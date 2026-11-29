@@ -99,6 +99,16 @@
   ],
   "recipes": [
     {
+      "id": "marvis-log",
+      "name": "抓 Marvis 请求头",
+      "when": "Marvis 报 503 / 风控拦截，要对照官方客户端真正发了哪些头",
+      "asset": "recipes/marvis-log.json",
+      "covers": [
+        "okhttp3.Request$Builder.header/addHeader",
+        "com.tencent.assistant.beacon.xb.getUsKey"
+      ]
+    },
+    {
       "id": "cipher-log",
       "name": "抓加密明文",
       "when": "App 有加密请求，想看明文",

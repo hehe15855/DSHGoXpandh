@@ -1529,6 +1529,12 @@ public class SettingsActivity extends Activity {
         w.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { writeCustom(); }
         });
+        // 2026-11-30：手写配置一次只能写一条（且是覆盖）。这里给一个能粘贴完整配方的入口，
+        // 多条 hook 一起写、与现有配置合并，不用为了三条 hook 反复覆盖。
+        Button wj = ghost(c4, "粘贴配方 JSON（可写多条 hook）");
+        wj.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showJsonRecipe(); }
+        });
 
         pageHead(pr[4], "设置",
                 "外观、隐身、底层隐藏、公告与文件位置。"
@@ -2703,6 +2709,107 @@ public class SettingsActivity extends Activity {
         toast(writeUser(p, j.toString()) ? p + ".json 已写入" : "写入失败，检查存储权限");
     }
 
+    /** 粘贴一条完整配方（可含多条 hook），与本 App 现有配置合并后写盘。 */
+    void showJsonRecipe() {
+        final String p = pkg();
+        if (p.length() == 0) { toast("先填目标包名"); return; }
+        final EditText e = new EditText(this);
+        e.setTextColor(TXT);
+        e.setHintTextColor(Color.parseColor("#5c6b7e"));
+        e.setTextSize(12);
+        e.setSingleLine(false);
+        e.setMinLines(9);
+        e.setGravity(Gravity.TOP | Gravity.LEFT);
+        e.setBackgroundDrawable(box(BG, LINE, 10));
+        e.setPadding(dp(12), dp(10), dp(12), dp(10));
+        e.setHint("{\"hooks\":[{\"class\":\"okhttp3.Request$Builder\",\"method\":\"header\",\"mode\":\"log\"}]}");
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.setBackgroundColor(BG);
+        sv.addView(e);
+        final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
+                .setTitle("粘贴配方 JSON")
+                .setView(sv)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("追加写入", null)
+                .create();
+        dlg.setOnShowListener(d -> {
+            try {
+                android.view.Window ww = dlg.getWindow();
+                if (ww != null) {
+                    ww.setBackgroundDrawable(dialogBg());
+                    int id = getResources().getIdentifier("alertTitle", "id", "android");
+                    if (id != 0) {
+                        android.view.View t = ww.findViewById(id);
+                        if (t instanceof TextView) ((TextView) t).setTextColor(TXT);
+                    }
+                    android.widget.Button nb = dlg.getButton(android.app.AlertDialog.BUTTON_NEGATIVE);
+                    if (nb != null) nb.setTextColor(SUB);
+                }
+            } catch (Throwable t) { }
+            android.widget.Button pb = dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+            if (pb != null) {
+                pb.setTextColor(ACC);
+                pb.setOnClickListener(v -> {
+                    String txt = e.getText().toString().trim();
+                    if (txt.length() == 0) { toast("内容是空的"); return; }
+                    String merged = mergeRecipe(p, txt);
+                    if (merged == null) { toast("JSON 不对：检查括号、引号，以及每条 hook 有没有 class 和 method"); return; }
+                    toast(writeUser(p, merged) ? "已写入 " + p + "，重启该 App 生效" : "写入失败，检查存储权限");
+                    dlg.dismiss();
+                });
+            }
+        });
+        dlg.show();
+    }
+
+    /** 把粘贴的 JSON 并进该 App 现有配置。接受三种写法：完整配置 / {"hooks":[...]} / 单条 hook 对象 / 纯数组。 */
+    String mergeRecipe(String p, String txt) {
+        try {
+            String t = txt.trim();
+            org.json.JSONObject in;
+            if (t.startsWith("[")) {
+                in = new org.json.JSONObject();
+                in.put("hooks", new org.json.JSONArray(t));
+            } else {
+                in = new org.json.JSONObject(t);
+            }
+            org.json.JSONArray add = in.optJSONArray("hooks");
+            if (add == null) {
+                if (!in.has("class") || !in.has("method")) return null;
+                add = new org.json.JSONArray();
+                add.put(in);
+                in = new org.json.JSONObject();
+            }
+            org.json.JSONObject cur = null;
+            try {
+                File f = new File(USERDIR, p + ".json");
+                if (f.exists()) {
+                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                    java.io.FileInputStream fi = new java.io.FileInputStream(f);
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = fi.read(buf)) > 0) bo.write(buf, 0, n);
+                    fi.close();
+                    cur = new org.json.JSONObject(bo.toString("UTF-8"));
+                }
+            } catch (Throwable ignored) { }
+            if (cur == null) cur = new org.json.JSONObject();
+            org.json.JSONArray hooks = cur.optJSONArray("hooks");
+            if (hooks == null) hooks = new org.json.JSONArray();
+            for (int i = 0; i < add.length(); i++) hooks.put(add.getJSONObject(i));
+            cur.put("hooks", hooks);
+            if (!cur.has("process")) cur.put("process", "main");
+            if (!cur.has("sample")) cur.put("sample", 2);
+            if (!cur.has("window_ms")) cur.put("window_ms", 1000);
+            if (!cur.has("head")) cur.put("head", 300);
+            if (!cur.has("tail")) cur.put("tail", 300);
+            if (!cur.has("max_logs")) cur.put("max_logs", 800);
+            return cur.toString();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     boolean writeUser(String p, String json) {
         try {
             File d = new File(USERDIR);
@@ -2710,9 +2817,35 @@ public class SettingsActivity extends Activity {
             FileOutputStream fo = new FileOutputStream(new File(d, p + ".json"), false);
             fo.write(json.getBytes("UTF-8"));
             fo.close();
+            // 2026-11-30：只写 /sdcard 是空转 —— HookEntry 在目标 App 进程里只读
+            // /data/user/0/<pkg>/files/dshxpandh.json。写完立刻同步过去，别再指望手拷。
+            syncToApp(p, json);
             refresh();
             return true;
         } catch (Throwable t) { return false; }
+    }
+
+    /** 把配方同步进目标 App 私有目录。走 su；拿不到 root 就静默失败，/sdcard 那份仍在。 */
+    boolean syncToApp(String p, String json) {
+        java.io.File tmp = null;
+        try {
+            tmp = new java.io.File(getCacheDir(), "recipe-sync.json");
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(tmp, false);
+            fo.write(json.getBytes("UTF-8"));
+            fo.close();
+            String base = "/data/user/0/" + p;
+            String dst = base + "/files/dshxpandh.json";
+            String cmd = "mkdir -p " + base + "/files && cp '" + tmp.getAbsolutePath() + "' '" + dst
+                    + "' && chmod 660 '" + dst + "' && chown $(stat -c %u:%g " + base + ") '" + dst + "'";
+            Process pr = Runtime.getRuntime().exec(new String[] { "su", "-c", cmd });
+            int rc = pr.waitFor();
+            try { pr.getInputStream().close(); pr.getErrorStream().close(); } catch (Throwable t) { }
+            return rc == 0;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (tmp != null) { try { tmp.delete(); } catch (Throwable t) { } }
+        }
     }
 
     String readAsset(String path) {
@@ -2744,8 +2877,46 @@ public class SettingsActivity extends Activity {
             if (on) { if (off.exists()) off.delete(); }
             else { File d = new File(CTRL); if (!d.exists()) d.mkdirs(); if (!off.exists()) off.createNewFile(); }
         } catch (Throwable t) {}
+        // 2026-11-30：关掉注入就把留在各目标 App 私有目录里的东西一并清掉。
+        // 不注入还留着配置文件，等于在别人家里留了张纸条 —— 而且没人会记得回来收。
+        int n = 0;
+        if (!on) { try { n = purgeTargets(false); } catch (Throwable t) { } }
         refresh();
-        toast(on ? "注入已开启" : "注入已关闭");
+        toast(on ? "注入已开启" : ("注入已关闭" + (n > 0 ? "，已清理 " + n + " 个 App 的残留" : "")));
+    }
+
+    /**
+     * 清掉目标 App 私有目录里的模块残留（配方 + hook 日志）。
+     * goneOnly=true 时只清「已经卸载了」的 App（设置页每次打开跑一次，兜住卸载这种没人管的场景）。
+     * 返回清掉的 App 个数。需要 root；拿不到就返回 0，不报错。
+     */
+    int purgeTargets(boolean goneOnly) {
+        java.io.File d = new java.io.File(USERDIR);
+        String[] fs = d.list();
+        if (fs == null) return 0;
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        for (String name : fs) {
+            if (!name.endsWith(".json")) continue;
+            String p = name.substring(0, name.length() - 5);
+            if (p.length() < 3 || p.indexOf('/') >= 0) continue;
+            if (goneOnly) {
+                boolean alive = true;
+                try { getPackageManager().getPackageInfo(p, 0); } catch (Throwable t) { alive = false; }
+                if (alive) continue;
+            }
+            sb.append("rm -f /data/user/0/").append(p).append("/files/dshxpandh.json ")
+              .append("/data/user/0/").append(p).append("/files/dshxpandh-hook.log; ");
+            n++;
+        }
+        if (n == 0) return 0;
+        try {
+            Process pr = Runtime.getRuntime().exec(new String[] { "su", "-c", sb.toString() + "true" });
+            pr.waitFor();
+        } catch (Throwable t) {
+            return 0;
+        }
+        return n;
     }
 
     static final int REQ_PICK = 1001;
@@ -3764,6 +3935,9 @@ public class SettingsActivity extends Activity {
         String cmd = "rm -f " + dst + " " + dst + "-wal " + dst + "-shm; "
                 + "cp /data/adb/lspd/config/modules_config.db " + dst + " && "
                 + "cp /data/adb/lspd/config/modules_config.db-wal " + dst + "-wal 2>/dev/null; "
+                // LSPosed 的库是 WAL 模式，数据可能全在 -wal 里；缺 -shm 时 SQLite 打不开，
+                // 表现就是三处「读配置库失败」。三个文件必须一起拷。
+                + "cp /data/adb/lspd/config/modules_config.db-shm " + dst + "-shm 2>/dev/null; "
                 + "chown " + uid + ":" + uid + " " + dst + " 2>/dev/null; "
                 + "chmod 600 " + dst + " 2>/dev/null; echo OK";
         Process p = null;
@@ -4514,23 +4688,42 @@ public class SettingsActivity extends Activity {
         // 原先把探针结果放前面，探针靠 /sdcard 上的 probe-* 文件；
         // 卸载重装后文件没了（probed=true 但 lastProbeInjected=false），
         // 三元表达式又短路掉 lspActive()，于是明明在跑却显示「未激活」。
-        boolean lspOk = lspActive()
-                || (rootV != null && rootV.booleanValue())
+        // libxposed service 绑上了，就是框架在管本模块（不需要 root，也不读库）。
+        // service 用不了时退回旧判据，但「读不到」不再判成未激活。
+        boolean svcActive = false;
+        try { svcActive = XposedStatus.isActive(); } catch (Throwable t) { }
+        // 三态，不再把「读不到」说成「已启用」：
+        //   读到 enabled=1 → 已激活（绿）
+        //   读到 enabled=0 → 未激活（红）
+        //   读不到        → 未知（灰），并说明这不是「未启用」
+        // 以前 rootV==null 直接算绿，结果在 LSPosed 里关掉模块、库又恰好读不到时，
+        // 界面还是一片绿——那就是在撒谎。
+        boolean explicitlyOff = rootV != null && !rootV.booleanValue();
+        boolean explicitlyOn = rootV != null && rootV.booleanValue();
+        boolean injectEvidence = svcActive || lspActive()
                 || (probed ? lastProbeInjected : (pFresh || probeCached()));
+        boolean unknown = !explicitlyOn && !explicitlyOff && !injectEvidence;
+        boolean lspOk = explicitlyOn || (!explicitlyOff && injectEvidence);
         boolean targetOk = alive.length() > 0;
         boolean connected = lspOk;
         // Root 只是增强：没它 hook 照常跑，少了"直读配置"和"一键开 LSPosed"而已
         boolean hasRoot = rootVerified;
 
-        // 激活＝绿底大卡，未激活＝红底，一眼能看出来
-        int bgCol = connected ? (darkMode ? 0xff16301A : 0xffE7F6E9) : (darkMode ? 0xff3A1D1D : 0xffFDECEC);
-        int fgCol = connected ? (darkMode ? 0xff7EE08C : 0xff1B5E20) : (darkMode ? 0xffF08A82 : 0xffB3261E);
-        int subCol = connected ? (darkMode ? 0xffB9D9BE : 0xff33603A) : (darkMode ? 0xffD8B0B0 : 0xff7A2E28);
+        // 激活＝绿底，未激活＝红底，状态读不到＝灰底（不冒充任何一种）
+        int bgCol = connected ? (darkMode ? 0xff16301A : 0xffE7F6E9)
+                : unknown ? (darkMode ? 0xff2A2A2A : 0xffEFEFEF)
+                : (darkMode ? 0xff3A1D1D : 0xffFDECEC);
+        int fgCol = connected ? (darkMode ? 0xff7EE08C : 0xff1B5E20)
+                : unknown ? (darkMode ? 0xffB0B0B0 : 0xff5A5A5A)
+                : (darkMode ? 0xffF08A82 : 0xffB3261E);
+        int subCol = connected ? (darkMode ? 0xffB9D9BE : 0xff33603A)
+                : unknown ? (darkMode ? 0xff909090 : 0xff6B6B6B)
+                : (darkMode ? 0xffD8B0B0 : 0xff7A2E28);
         if (banner != null) banner.setBackgroundDrawable(box(bgCol, 0, 14));
-        bannerHead.setText(connected ? "模块已激活" : "模块未激活");
+        bannerHead.setText(connected ? "模块已激活" : unknown ? "模块状态未知" : "模块未激活");
         bannerHead.setTextColor(fgCol);
         if (bannerIcon != null) {
-            bannerIcon.setText(connected ? "✓" : "✕");
+            bannerIcon.setText(connected ? "✓" : unknown ? "?" : "✕");
             bannerIcon.setTextColor(fgCol);
         }
         bannerBody.setTextColor(subCol);
@@ -4567,11 +4760,12 @@ public class SettingsActivity extends Activity {
             if (!hasRoot) sb2.append("\n· 没有 Root：少了「直读框架状态」和「一键打开 LSPosed」，hook 不受影响");
         } else {
             // LSPosed 是命脉：没有它，一行 hook 都不会跑
-            if (rootV != null) {
+            if (unknown) {
+                sb2.append("\n· 读不到 LSPosed 配置库，无法确认启用状态 —— 这不等于未启用");
+                sb2.append("\n   去 LSPosed 里看本模块的开关：开着就是好的，关了就打开");
+            } else {
                 sb2.append("\n✕ 缺少 LSPosed 授权 —— 模块不会生效，所有 hook 都不工作");
                 sb2.append("\n   去模块列表开启本模块，再把本 App 划掉重开");
-            } else {
-                sb2.append("\n· LSPosed 状态没读到，点这里打开它确认");
             }
             // Root 只是增强，明说丢了什么、没丢什么
             if (hasRoot) sb2.append("\n✓ Root 权限已授予");
@@ -4598,6 +4792,7 @@ public class SettingsActivity extends Activity {
         // 一进来就探一次：回到页面时状态要是旧的，用户会以为模块还在
         runProbe();
         try { probeRootOnce(); } catch (Throwable t) { }
+        try { XposedStatus.init(this); } catch (Throwable t) { }
         try { refreshRootVerdict(); } catch (Throwable t) { }
         try { refreshRootInfo(); } catch (Throwable t) { }
         // 重装后 apk_path 会失效，进来就自动校正一次（没 root 就只是读一下失败，无副作用）
@@ -4647,6 +4842,8 @@ public class SettingsActivity extends Activity {
     }
 
     void refresh() {
+        // 兜住「App 被卸载」这种没人会回来收的场景：刷新时顺手清一次（没有残留就零成本）
+        try { purgeTargets(true); } catch (Throwable t) { }
         boolean off = new File(OFF).exists();
         File cmd = new File(CMD);
         if (sw != null) {

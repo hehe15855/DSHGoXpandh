@@ -29,6 +29,11 @@ MODERN=$(pick \
 ANN=$(pick \
   $D/api-libxposed/deps/annotation.jar \
   ./api-libxposed/deps/annotation.jar)
+# libxposed service：模块 App 靠它从框架拿「是否激活 / 作用域」。
+# 它带一个 provider 组件，jar 必须一起进 dex（不能只放 classpath）。
+SVC=$(pick \
+  $D/api-libxposed/deps/service.jar \
+  ./api-libxposed/deps/service.jar)
 [ -z "$AJ" ] && { echo 'android.jar not found, set ANDROID_JAR'; exit 1; }
 # 旧 xapi.jar 已非必需：代码已完全迁移到 libxposed 新 API。有就带上（兼容），没有也能编。
 [ -z "$XI" ] && XI=/dev/null
@@ -62,16 +67,21 @@ find $D/src -name "*.java" > $D/srcs.txt
 MODERN_CP=""
 [ -n "$MODERN" ] && MODERN_CP=":$MODERN"
 [ -n "$ANN" ] && MODERN_CP="$MODERN_CP:$ANN"
+[ -n "$SVC" ] && MODERN_CP="$MODERN_CP:$SVC"
 javac --release 17 -nowarn -cp $XI:$AJ$MODERN_CP -d $D/classes @$D/srcs.txt
 find $D/classes -name "*.class" > $D/cls.txt
-d8 --min-api 24 --lib $APJ --output $D/dexout $(cat $D/cls.txt | tr '\n' ' ')
+d8 --min-api 24 --lib $APJ --output $D/dexout $(cat $D/cls.txt | tr '\n' ' ') $SVC
 cp $D/base.apk $D/mod.apk
 (cd $D/dexout && zip -q -u $D/mod.apk *.dex)
-printf '%s\n' "$PKG.HookEntry" > $D/assets/xposed_init
 # 新版 libxposed 的注册元数据：META-INF/xposed/*（没有它，新入口不会被框架加载）
 if [ -d "$D/meta-xposed" ]; then
   mkdir -p "$D/metapack/META-INF/xposed"
   cp "$D/meta-xposed"/* "$D/metapack/META-INF/xposed/" 2>/dev/null || true
+  # 有新 API 元数据时不再写老式 assets/xposed_init：两个入口同时存在会让 HookEntry 被调两次。
+  # 参照原版 v203：它只有 META-INF/xposed/java_init.list，没有 assets/xposed_init。
+  rm -f $D/assets/xposed_init
+else
+  printf '%s\n' "$PKG.HookEntry" > $D/assets/xposed_init
 fi
 (cd $D && zip -q -r -u mod.apk assets/)
 [ -d "$D/metapack" ] && (cd $D/metapack && zip -q -r -u ../mod.apk META-INF/) || true

@@ -1,0 +1,25 @@
+{
+  "process": "main",
+  "sample": 1,
+  "window_ms": 1000,
+  "head": 400,
+  "tail": 200,
+  "max_logs": 2000,
+  "hooks": [
+    {
+      "class": "okhttp3.Request$Builder",
+      "method": "header",
+      "mode": "log"
+    },
+    {
+      "class": "okhttp3.Request$Builder",
+      "method": "addHeader",
+      "mode": "log"
+    },
+    {
+      "class": "com.tencent.assistant.beacon.xb",
+      "method": "getUsKey",
+      "mode": "log"
+    }
+  ]
+}

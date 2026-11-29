@@ -38,7 +38,7 @@ public class HookEntry {
     private static final String SELF = "io.github.hehe15855.dshxpandh";
     /** 调试日志开关：从 prefs 的 debugLog 读，隐身开着也能输出日志 */
     private static boolean DEBUG_LOG = false;
-    private static final String VER = "v175";
+    private static final String VER = "v225";
     // 控制目录：统一为 /sdcard/DSHxpandh（单一目录，不做多候选）
     private static final String ROOT = pickRoot();
     private static String pickRoot() {
@@ -582,6 +582,7 @@ public class HookEntry {
                 if (!isProbe) beat(aliveFile, procName, pkg);
             } catch (Throwable ta) {}
             emit(pkg, "attached " + safe(procName));
+            // 2026-11-29 清理：Marvis 出票桥已撤（本机出票走 tools/uskey 的 4617 服务，不走这里）
             // 优先级：App 专属外部 > App 专属内置 > 全局外部 > 全局内置
             // 全局 /sdcard 放最后，否则一个文件会盖掉所有 App 的专属配置
             String src = null;
@@ -685,8 +686,10 @@ public class HookEntry {
             int legacy = n(cfg, "max_len", -1);
             if (head < 0) head = legacy > 0 ? legacy / 2 : 200;
             if (tail < 0) tail = legacy > 0 ? legacy / 2 : 200;
-            head = clamp(head, 0, 512, 200);
-            tail = clamp(tail, 0, 512, 200);
+            // 2026-11-30：原来硬顶 512 字节，协议抓包时中间段永远被掐掉（1500 字节的 JSON 只能看到头尾）。
+            // 放开到 16KB —— hexish 一字节最多 4 字符，够看一整个 4KB 的包。
+            head = clamp(head, 0, 16384, 200);
+            tail = clamp(tail, 0, 4096, 200);
             int nh = 0;
             List<?> hooks = list(cfg, "hooks");
             if (hooks != null) {
@@ -2020,11 +2023,16 @@ public class HookEntry {
     private static volatile boolean SILENT = false;
 
     /** 强制日志：无视 SILENT，用于验证隐身这类「必须能看见」的关键节点。 */
+
     private static void emitAlways(String pkg, String msg) {
         try { XpBridge.log(TAG + " [" + pkg + "] " + msg); } catch (Throwable t) {}
     }
 
     private static void emit(String pkg, String msg) {
+        // 2026-11-30：隐身开着时 SILENT 会把日志整个吞掉，而 DEBUG_LOG 要从模块 prefs 读 ——
+        // 目标进程是别的 uid，读不到模块私有目录，于是排查时永远看不到 hook 输出。
+        // 这里先落一份到**目标 App 自己的**私有目录（一定有写权限），不受静默与预算影响。
+        hookFile(pkg, msg);
         // DEBUG_LOG 优先于隐身静默：排查时把 debugLog 打开，隐身开着也能看日志
         if (SILENT && !DEBUG_LOG) return;
         int left = LEFT.decrementAndGet();
@@ -2034,6 +2042,25 @@ public class HookEntry {
         }
         try { XpBridge.log(TAG + " [" + pkg + "] " + msg); } catch (Throwable t) {}
     }
+    /** hook 输出落地：写目标 App 私有目录，DSH 侧用 root 读。静默/隐身都不影响。 */
+    private static void hookFile(String pkg, String msg) {
+        java.io.FileOutputStream fo = null;
+        try {
+            String p = pkg == null ? "unknown" : pkg.replace(':', '_');
+            java.io.File f = new java.io.File("/data/user/0/" + p + "/files/dshxpandh-hook.log");
+            // 不靠人记着清：超过一小时没写过就整个删掉，下次写重建。
+            // 排查是「几分钟内抓一段」，不是长期驻留；不活跃就不该在别人 App 里留文件。
+            long age = System.currentTimeMillis() - f.lastModified();
+            if (f.exists() && age > 3600_000L) f.delete();
+            if (f.length() > 8 * 1024 * 1024) f.delete();
+            fo = new java.io.FileOutputStream(f, true);
+            fo.write((System.currentTimeMillis() + " [" + pkg + "] " + msg + "\n").getBytes("UTF-8"));
+        } catch (Throwable t) {
+        } finally {
+            if (fo != null) { try { fo.close(); } catch (Throwable t) {} }
+        }
+    }
+
     static class MiniJson {
         private final String s;
         private int i;
