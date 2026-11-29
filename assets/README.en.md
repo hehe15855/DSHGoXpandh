@@ -32,6 +32,23 @@ Six modes, all runtime:
 
 Ships with **13 recipes** and **9 web scripts**, each toggleable. All scripts default to off.
 
+
+### Conditional argument rewriting
+
+`args` rewrites **every** call by default. Add `when` to narrow it:
+
+```json
+{ "class": "com.x.Api", "method": "build", "mode": "args",
+  "when":  { "i": 0, "equals": "5219" },
+  "when2": { "i": 1, "contains": "0003" },
+  "set":   [ { "i": 1, "v": "\u0000\u0004..." } ] }
+```
+
+- `i` is the argument index (0-based); `contains` is a substring test, `equals` is exact
+- **byte[] arguments are compared as hex** (previously you only got `[B@7f8a9c`, which is useless), so writing `0003` actually matches
+- Both `when` and `when2` must pass, which lets you gate on one argument (a cmd id) and rewrite another (the body)
+
+---
 ## Three WebView engines
 
 This is where it differs from most similar modules — many only support the standard WebView, so they stop working in a vendor's own browser.

@@ -91,6 +91,14 @@ rm /sdcard/DSHxpandh/abilities/js.off      # 开回来
 
 可用 key：`log` `args` `return` `js` `cookie` `call`（见 capabilities.json 的 modes）
 
+`args` 改参数可以加条件，只改符合条件的调用：
+
+- `when: { i: 0, equals: "5219" }` —— 第 0 个参数精确等于 5219 才动
+- `when2: { i: 1, contains: "0003" }` —— 第二个条件，两个都满足才动
+- byte[] 参数自动转 hex 比较，直接写 `0003` 即可（以前只拿到 `[B@hash`，匹配不了）
+- 例：只改 cmdId=5219 那次调用的 body → `when:{i:0,equals:"5219"}` + `set:[{i:1,v:"..."}]`
+
+
 ### 4. 下发一次性命令
 
 **用工具，别手写文件**：

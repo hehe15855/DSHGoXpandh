@@ -732,21 +732,22 @@ public class HookEntry {
         if (mtd.length() == 0) return;
         List<?> setList = list(h, "set");
         Map<?, ?> whenMap = m(h, "when");
+        Map<?, ?> when2Map = m(h, "when2");
         List<?> clsList = list(h, "classes");
         if (clsList != null && clsList.size() > 0) {
             for (Object co : clsList) {
                 String c = String.valueOf(co);
-                if (c.length() > 0) hookOne(pkg, cl, c, mtd, s(h, "mode"), s(h, "return_value"), setList, whenMap, sample, win, head, tail, s(h, "js"), s(h, "value"), s(h, "match"));
+                if (c.length() > 0) hookOne(pkg, cl, c, mtd, s(h, "mode"), s(h, "return_value"), setList, whenMap, when2Map, sample, win, head, tail, s(h, "js"), s(h, "value"), s(h, "match"));
             }
             return;
         }
         String cls = s(h, "class");
         if (cls.length() == 0) return;
-        hookOne(pkg, cl, cls, mtd, s(h, "mode"), s(h, "return_value"), setList, whenMap, sample, win, head, tail, s(h, "js"), s(h, "value"), s(h, "match"));
+        hookOne(pkg, cl, cls, mtd, s(h, "mode"), s(h, "return_value"), setList, whenMap, when2Map, sample, win, head, tail, s(h, "js"), s(h, "value"), s(h, "match"));
     }
 
     private void hookOne(final String pkg, ClassLoader cl, final String cls, final String mtd,
-                         final String mode, final String ret, final List<?> setList, final Map<?, ?> whenMap,
+                         final String mode, final String ret, final List<?> setList, final Map<?, ?> whenMap, final Map<?, ?> when2Map,
                          final int sample, final long win, final int head, final int tail, final String js, final String val, final String match) {
         Class<?> c = null;
         try { c = XpBridge.findClass(cls, cl); }
@@ -764,7 +765,10 @@ public class HookEntry {
                 XpBridge.hookMethod(m, new XpCallback() {
                     @Override protected void beforeHookedMethod(XpParam p) {
                         try {
-                            if (mode.equals("args")) { applyArgs(pkg, key, p, setList, sample, win); return; }
+                            if (mode.equals("args")) {
+                                if (whenMap != null && whenMap.size() > 0 && !matchWhen(p.getArgs(), whenMap)) return;
+                                if (when2Map != null && when2Map.size() > 0 && !matchWhen(p.getArgs(), when2Map)) return;
+                                applyArgs(pkg, key, p, setList, sample, win); return; }
                             // when: 只在指定参数含关键词时改写，否则放行
                             if (whenMap != null && whenMap.size() > 0 && !matchWhen(p.getArgs(), whenMap)) return;
                             if (!allow(key, sample, win)) return;
@@ -848,15 +852,34 @@ public class HookEntry {
         return o instanceof Map ? (Map<?, ?>) o : null;
     }
 
+    // byte[] 参数在 String.valueOf 下只会得到 "[B@hash"，没法按内容判断；换成 hex 比较
+    private static String hexOf(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (int i = 0; i < b.length; i++) {
+            int v = b[i] & 0xff;
+            sb.append(HEX[v >> 4]).append(HEX[v & 0xf]);
+        }
+        return sb.toString();
+    }
+
     private static boolean matchWhen(Object[] args, Map<?, ?> w) {
         if (args == null) return false;
         int i = n(w, "i", -1);
         if (i < 0 || i >= args.length) return false;
         String want = s(w, "contains");
+        String eq = s(w, "equals");
         Object a = args[i];
-        String got = a == null ? "" : String.valueOf(a);
-        if (want.length() == 0) return true;
-        return got.contains(want);
+        String got;
+        if (a instanceof byte[]) {
+            got = hexOf((byte[]) a);
+            want = want.toLowerCase().replace(" ", "").replace("0x", "");
+            eq = eq.toLowerCase().replace(" ", "").replace("0x", "");
+        } else {
+            got = a == null ? "" : String.valueOf(a);
+        }
+        if (eq.length() > 0) return got.equals(eq);
+        if (want.length() > 0) return got.contains(want);
+        return true;
     }
 
     // 改入参：按 set 列表逐位替换，记录改动前后
