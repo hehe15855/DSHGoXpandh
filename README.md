@@ -34,14 +34,42 @@ Android 上想改一个 App 的行为，常见做法是拆包、改 smali、重�
 
 这是相对同类工具的主要差别——很多模块只支持标准 WebView，遇到自带浏览器就失效。
 
-| 内核 | 常见场景 |
-|---|---|
-| 标准 `android.webkit.WebView` | 大多数 App 内置网页 |
-| 腾讯 XWeb | 微信、QQ |
-| Chromium `AwContents` | OPPO / Chrome / 夸克 / UC 等自带浏览器 |
+| 内核 | 常见场景 | 状态 |
+|---|---|---|
+| 标准 `android.webkit.WebView` | 大多数 App 内置网页 | ✅ |
+| 腾讯 XWeb | 微信、QQ 等 | ✅ |
+| Chromium `AwContents` | OPPO / Chrome / 夸克 / UC 等自带浏览器 | ✅ |
+| 纯自研内核 | 少数厂商定制浏览器 | ❌ 无统一 hook 点 |
 
 注入时机是页面加载 + 每 12 秒兜底重注入，页面重渲染后效果不会丢。
 
+### 脚本放哪、怎么改
+
+脚本是纯文本，放在控制目录里，改完 3 秒内自动重新注入，**不用重启 App、不用重编模块**：
+
+```
+scripts/<名字>.js          ← 全 App 生效
+```
+
+只想对某个 App 生效、或者要传参，用 `dshxpandh_inject`，脚本里写 `__MATCH__` / `__VAL__` 占位。
+
+### 写脚本的两个约束
+
+**必须幂等。** 页面重绘会反复执行同一个脚本，重复插入不能有副作用——
+内置示例的做法是直接 `append` 一个 `<style>`，插多次也无害。如果要做「只跑一次」的逻辑，
+自己加一个标记位判断。
+
+**注入对象是页面，不是原生命令。** 模块只碰得到 WebView 里的 DOM/JS，
+原生界面（原生 View、原生弹窗）改不了——那是 hook Java 方法的事，不是注入脚本的事。
+
+### 怎么确认真的进去了
+
+```bash
+# 看模块日志里有没有 js-attach
+psh 'grep js-attach /data/adb/lspd/log/modules*.log | tail -3'
+```
+
+脚本里也可以 `console.log`，配合 WebView 调试（`chrome://inspect`）看输出。
 ## 实战：把一个 App 的加密看穿
 
 > 下面不是演示，是昨夜真跑出来的。目标是某 App 的短连接协议，请求体 AES-GCM 加密、JCE 序列化。

@@ -34,46 +34,40 @@ Ships with **13 recipes** and **9 web scripts**, each toggleable. All scripts de
 
 ## Three WebView engines
 
-| Engine | Where |
-|---|---|
-| `android.webkit.WebView` | Most in-app web views |
-| Tencent XWeb | WeChat, QQ |
-| Chromium `AwContents` | OPPO / Chrome / Quark / UC |
+This is where it differs from most similar modules — many only support the standard WebView, so they stop working in a vendor's own browser.
 
-Injection runs on load plus a periodic pass, surviving re-renders.
+| Engine | Typical case | Status |
+|---|---|---|
+| Standard `android.webkit.WebView` | Most in-app webviews | ✅ |
+| Tencent XWeb | WeChat, QQ | ✅ |
+| Chromium `AwContents` | OPPO / Chrome / Quark / UC browsers | ✅ |
+| Vendor-proprietary engines | A few custom browsers | ❌ no common hook point |
 
-## Stealth
+Injection happens on page load, with a 12-second fallback reinjection, so a re-rendered page keeps your changes.
 
-On by default. **Main process and subprocesses both get it** (`:push` / `:sandbox` / `:downloads` are where detectors live).
+### Where scripts live
 
-Covers 18 categories / 22 hook points:
+Scripts are plain text. Drop one in the control directory and it reinjects within 3 seconds — **no app restart, no module rebuild**:
 
-| Surface | What is blocked |
-|---|---|
-| **Class names** | `loadClass` throws `ClassNotFoundException` for any Xposed / LSPosed / libxposed class |
-| **System properties** | `getProperty` / `SystemProperties.get` / `getInt` / `getBoolean` return empty for framework keys |
-| **Environment** | `getenv(key)` and the no-arg `getenv()` (full table) both drop framework entries |
-| **Suspicious paths** | `/data/adb/modules`, `lspd`, `xposedbridge.jar` — `exists` / `isFile` / `isDirectory` / `listFiles` all say no |
-| **Package lists** | `getInstalledPackages(AsUser)` / `getInstalledApplications(AsUser)` / `queryIntentActivities` omit the module |
-| **Single package** | `getPackageInfo` / `getApplicationInfo` (incl. `AsUser`) throw `NameNotFoundException` |
-| **Processes & services** | `getRunningAppProcesses` / `getRunningServices` / `getRunningTasks` filtered |
-| **Stack & reflection** | `getStackTrace` / `getAllStackTraces` drop framework frames; `getDeclaredMethods` / `getFields` drop `$xposed` members |
-| **Annotations** | `getAnnotations` / `getDeclaredAnnotations` strip xposed-related annotations |
-| **Process spawn** | `Runtime.exec` and `ProcessBuilder.start` refuse commands pointing at suspicious paths |
-| **File reads** | NIO `Files.readAllBytes` / `Os.readlink` / `File.getCanonicalPath` blocked |
-| **Debugger** | `isDebuggerConnected` / `waitingForDebugger` / `isNativeDebuggerConnected` always false |
-| **Install source** | `getInstallerPackageName` answers `com.android.vending` for the module (hides sideloading) |
-| **Signatures** | `checkSignatures` returns `SIGNATURE_NO_MATCH` when the module is involved |
-| **Calling source** | `getCallingPackage` / `getCallingActivity` never expose the module |
-| **Native libs** | `ClassLoader.loadLibrary` throws `UnsatisfiedLinkError` for frida / xposed / lspd / substrate |
-| **ApplicationInfo** | `nativeLibraryDir` nulled when it carries module traces |
-| **uid lookup** | `getPackagesForUid` filters the module out |
+```
+scripts/<name>.js          ← applies to every app
+```
 
-Disable with `stealth.off` in the control directory — but **the honest boundary** is: Java layer only.
+For a single app, or when you need parameters, use `dshxpandh_inject` and put `__MATCH__` / `__VAL__` placeholders in the script.
 
-Native code reading `/proc/self/maps` directly, ART page-attribute checks, vaddr scans — Java cannot see or block those.
-Dedicated detectors (Holmes and similar) walk the native path and will still find traces. Stopping those needs a Zygisk module or kernel layer.
+### Two rules for writing scripts
 
+**Be idempotent.** A repaint re-runs the script, so it must be harmless when run many times. The bundled examples just `append` a `<style>` element — inserting it ten times changes nothing. If you need run-once logic, guard it yourself.
+
+**You are injecting into a page, not patching native UI.** The module only reaches DOM/JS inside a WebView. Native views and native dialogs are out of reach — those need a Java method hook, not an injected script.
+
+### Verifying it actually landed
+
+```bash
+psh 'grep js-attach /data/adb/lspd/log/modules*.log | tail -3'
+```
+
+You can also `console.log` in your script and watch it through WebView debugging (`chrome://inspect`).
 ## In the field: pulling an app's crypto apart
 
 > Not a demo. This is what actually came out of one night's work on an app whose request bodies are AES-GCM encrypted and JCE-serialised.
