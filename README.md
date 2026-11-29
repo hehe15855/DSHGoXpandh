@@ -42,6 +42,69 @@ Android 上想改一个 App 的行为，常见做法是拆包、改 smali、重�
 
 注入时机是页面加载 + 每 12 秒兜底重注入，页面重渲染后效果不会丢。
 
+## 实战：把一个 App 的加密看穿
+
+> 下面不是演示，是昨夜真跑出来的。目标是某 App 的短连接协议，请求体 AES-GCM 加密、JCE 序列化。
+
+### 一条配方
+
+这个 App 所有请求都过 `Codec.build(int cmdId, byte[] body, String funId, int flags)`——构包入口。挂它：
+
+```json
+{
+  "process": "main",
+  "sample": 5,
+  "head": 400,
+  "tail": 200,
+  "max_logs": 500,
+  "hooks": [
+    { "class": "com.sample.app.net.Codec", "method": "build", "mode": "log" }
+  ]
+}
+```
+
+写进 `/data/user/0/<包名>/files/dshxpandh.json`，重启一次 App，然后就是看日志。
+
+### 拿到的东西
+
+```
+IN  Codec.build(200, \0d\00\00\01\00\1c&\00<l, null, 12)      ← 认证请求，cmdId=200
+IN  Codec.build(5019, \00\03, , 4)
+OUT Codec.build -> Packet(requestId=2, compressType=0, body=[89,89,66,0,0,0,0, 10,0,3,26,…])
+```
+
+- **入参就是明文**（加密前），**返回值就是完整包**（加密后），一对都齐
+- body 里能直接读到票据：`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
+- 设备号 `<device-id>` 也是明文躺在里面
+
+一份日志 40 对 IN/OUT，够理清整个请求-响应模型，**没有反编译一行代码**。
+
+### 为什么不是 frida
+
+先用 frida 试的 Java 层，两次都失败：
+
+| 版本 | 结果 |
+|---|---|
+| 17.27 | `Java is not defined`（17 起 bridge 外置，需要 frida-compile 打包） |
+| 16.1.4 | `android.js:1591 not a function`（老版本对 Android 14+ 不兼容） |
+
+frida-compile 打包后 `Java.available` 是 true，但一调 `Java.use` 就 **SIGABRT**：
+
+```
+signal 6 (SIGABRT)
+Abort message: Check failed: !ReadFlag(ThreadFlag::kSuspensionImmune, …)
+```
+
+ART 线程标志检查失败，App 直接崩。换模块之后**全程没崩过一次**，配置改了也不用重启 App。
+
+### 边界也说清楚
+
+模块只看得到 Java 层。那个 App 真正的加密在 `libcodec.so` 里（AES 密钥、IV 派生），
+这部分模块不碰——要看得靠 frida 的 native hook。
+
+**分工**：Java 层用模块，native 层用 frida。判断错了会白忙。
+
+---
 ## 能力分界：哪件事该谁做
 
 模块只管 **Java 层**。判断错了会白忙——Java 层的事用反汇编改文件是弯路，native 的事配配方永远不生效。

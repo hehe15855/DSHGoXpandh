@@ -74,6 +74,69 @@ Disable with `stealth.off` in the control directory — but **the honest boundar
 Native code reading `/proc/self/maps` directly, ART page-attribute checks, vaddr scans — Java cannot see or block those.
 Dedicated detectors (Holmes and similar) walk the native path and will still find traces. Stopping those needs a Zygisk module or kernel layer.
 
+## In the field: pulling an app's crypto apart
+
+> Not a demo. This is what actually came out of one night's work on an app whose request bodies are AES-GCM encrypted and JCE-serialised.
+
+### One recipe
+
+Every request went through `Codec.build(int cmdId, byte[] body, String funId, int flags)` — the packet builder. Hook it:
+
+```json
+{
+  "process": "main",
+  "sample": 5,
+  "head": 400,
+  "tail": 200,
+  "max_logs": 500,
+  "hooks": [
+    { "class": "com.sample.app.net.Codec", "method": "build", "mode": "log" }
+  ]
+}
+```
+
+Drop it at `/data/user/0/<pkg>/files/dshxpandh.json`, restart the app once, then read the log.
+
+### What came out
+
+```
+IN  Codec.build(200, \0d\00\00\01\00\1c&\00<l, null, 12)      ← auth request, cmdId=200
+IN  Codec.build(5019, \00\03, , 4)
+OUT Codec.build -> Packet(requestId=2, compressType=0, body=[89,89,66,0,0,0,0, 10,0,3,26,…])
+```
+
+- **Arguments are the plaintext** (before encryption); **the return value is the finished packet**
+- The ticket is right there in the body: `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
+- So is the device id: `<device-id>`
+
+40 IN/OUT pairs were enough to reconstruct the whole request/response model — **without decompiling a single line**.
+
+### Why not frida
+
+Tried frida's Java layer first. It failed twice:
+
+| Version | Result |
+|---|---|
+| 17.27 | `Java is not defined` (bridge is external since 17, needs `frida-compile`) |
+| 16.1.4 | `android.js:1591 not a function` (too old for Android 14+) |
+
+After bundling with `frida-compile`, `Java.available` was true — but the first `Java.use` call killed the app:
+
+```
+signal 6 (SIGABRT)
+Abort message: Check failed: !ReadFlag(ThreadFlag::kSuspensionImmune, …)
+```
+
+The module never crashed the app once, and config changes don't need a restart.
+
+### The boundary, stated plainly
+
+The module only sees the Java layer. That app's actual crypto lives in `libcodec.so` —
+keys, IV derivation, everything — and this module does not touch native code. That part needs frida.
+
+**Java layer → module. Native layer → frida.** Get that wrong and you waste a day.
+
+---
 ## Where the boundary is
 
 **Java layer only.** If the logic lives in a `.so`, no recipe will fire.
