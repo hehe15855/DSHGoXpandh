@@ -212,7 +212,7 @@ public class SettingsActivity extends Activity {
         try {
             android.content.SharedPreferences p = getSharedPreferences(DshxpandhProvider.PREFS, 0);
             if (p.getBoolean("stealthUserSet", false)) return;      // 用户自己定过，不碰
-            if (!p.getBoolean("stealth", false)) {
+            if (!readStealth()) {
                 p.edit().putBoolean("stealth", true).putBoolean("stealthInit", true).commit();
             }
         } catch (Throwable t) {}
@@ -3356,11 +3356,30 @@ public class SettingsActivity extends Activity {
         } catch (Throwable t) {}
     }
 
+    /**
+     * 统一读隐身状态。
+     *
+     * 历史遗留：写入统一用字符串 "1"/"0"（见 setStealth 的注释），但早先读的地方一律 getBoolean，
+     * 而 SharedPreferences 里同一个 key 只能有一种类型 —— 写 String 后用 getBoolean 读会落到默认值 false。
+     * 表现就是「隐身明明开着，界面显示关；点开关也不生效，下次再开还是关」。
+     * 这里按实际类型兼容读取，Bool / String / Int 都认。
+     */
+    boolean readStealth() {
+        try {
+            Object v = getSharedPreferences(DshxpandhProvider.PREFS, 0).getAll().get("stealth");
+            if (v instanceof Boolean) return (Boolean) v;
+            if (v instanceof String) {
+                String s = (String) v;
+                return "1".equals(s) || "true".equalsIgnoreCase(s);
+            }
+            if (v instanceof Integer) return ((Integer) v) != 0;
+        } catch (Throwable t) { }
+        return false;
+    }
+
     /** 隐身开关：以 SharedPreferences 为主（目标进程走 provider 读），文件只做老版本兼容 */
     boolean stealthOn() {
-        try {
-            return getSharedPreferences(DshxpandhProvider.PREFS, 0).getBoolean("stealth", false);
-        } catch (Throwable t) { return false; }
+        return readStealth();
     }
 
     void setStealth(boolean on) {
@@ -3401,7 +3420,7 @@ public class SettingsActivity extends Activity {
     /** 隐身开着才清。没开隐身就没有「不留痕」这个需求，硬清只会让用户莫名其妙少文件。 */
     void scrubIfStealth(final String why) {
         boolean on = false;
-        try { on = getSharedPreferences(DshxpandhProvider.PREFS, 0).getBoolean("stealth", false); } catch (Throwable t) { }
+        try { on = readStealth(); } catch (Throwable t) { }
         if (!on) return;
         new Thread(new Runnable() {
             @Override public void run() { try { scrubSharedCmds(); } catch (Throwable t) { } }

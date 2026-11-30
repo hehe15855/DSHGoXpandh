@@ -1,5 +1,17 @@
 # 更新日志
 
+## v13.4.0 (228)（2026-11-30）
+
+### 修复
+
+- **隐身开关打不开 / 显示与实际不符**：`stealthOn()` 用 `getBoolean("stealth")` 读，而写入统一是字符串 `"1"/"0"`
+  （`setStealth` 的注释里早写明「同一个 key 只能有一种类型」）。SharedPreferences 里写 String 再用 getBoolean 读，
+  会落到默认值 `false` —— 于是界面永远显示「隐身关」，点开也立刻弹回去，看起来就是开关坏了。
+  新增 `readStealth()` 按实际类型兼容读取（Boolean / String / 整数都认），三处调用点
+  （`ensureStealthDefault` / `stealthOn` / `scrubIfStealth`）统一改走它。
+
+  > 影响面仅限设置界面。目标进程侧（`HookEntry.stealthOn`）本来就是「标记文件优先 + prefs 兜底」，不受影响。
+
 ## v13.4.0 (227)（2026-11-30）
 
 ### 文档（无代码行为变化）
