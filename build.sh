@@ -52,6 +52,11 @@ echo "version sync: v$VC"
 node "$D/sync-texts.mjs" "$D"
 # 源码级审验：缺失/遗漏/冲突/重复/语义/优化，未过不许打包
 # 源码审验。退出码约定：0=通过 / 1=真问题（中止）/ 其他=脚本自身故障（只警告，不阻断）
+# 描述/实现一致性体检：改了实现但描述没跟上时，在这就拦下（详见 xmod-lint.sh）
+bash "$D/xmod-lint.sh"
+LINT_RC=$?
+if [ "$LINT_RC" != "0" ]; then echo "❌ 描述与实现不一致，中止打包（修完再编译）"; exit 1; fi
+
 node "$D/audit.mjs" "$D" --pre; AUDIT_RC=$?
 if [ "$AUDIT_RC" = "1" ]; then echo "❌ 源码审验发现问题，中止打包"; exit 1; fi
 if [ "$AUDIT_RC" != "0" ]; then echo "⚠️ 审验脚本自身故障（rc=$AUDIT_RC），跳过闸门继续打包 —— 规则坏了不能挡住发布"; fi
