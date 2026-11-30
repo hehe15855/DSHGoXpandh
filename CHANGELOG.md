@@ -1,4 +1,31 @@
 # 更新日志
+
+## v13.4.0 (227)（2026-11-30）
+
+### 文档（无代码行为变化）
+
+- **新增「和 frida 怎么配合」整章**：分工表（Java 层用模块、native 层用 frida）、三种配合方式
+  （先 frida 定位再模块固化 / 各管一层同时开 / 能省就省）、frida 单独用的七条边界、模块自己的边界。
+- **DSH 对接段补全**：列出控制目录里给助手看的文件，写明「助手能替你做什么 / 做不到什么」。
+- **内部说明同步**：`DSH-GUIDE.md` 的五步判断与对照表加入 frida 分支，并新增「和 frida 怎么配合」一节；
+  `capabilities.json` 的边界表、判据与决策步骤同步；`README.en.md` 新增 *Working with frida* 章节；
+  `HELP.md` 新增第 9 节「配方套上了没反应：逻辑可能在 native」，按排查顺序给出三条原因与换 frida 的判据。
+
+### 修正
+
+- 配方数量校准：13 → 15（此前漏记 `marvis-log` 与 `marvis-ticket`）。
+
+## v13.3.1 (226)（2026-11-30）
+
+### 新增
+
+- **`<init>` 构造器 hook**：`method` 写 `<init>` 时改走 `XpBridge.hookAllConstructors`，于是能改构造参数（如 `Ticket(byte type, byte[] value)`）。此前 `hookOne` 只遍历 `getDeclaredMethods()`，构造器一律钩不到。
+- **`set.v` 支持 `hex:` 前缀**：byte[] 参数可以写 `hex:0d00010080...` 直接指定任意二进制。此前走 `v.getBytes("UTF-8")`，含 `0x00` 的值会被截断或损坏。
+
+### 用例
+
+- `assets/recipes/marvis-ticket.json`：当 `Ticket` 构造时 type=5，把 value 换成指定票（YYB 协议 csTicket）。
+
 ## v13.3.1 (225)（2026-11-30）
 
 ### 新增

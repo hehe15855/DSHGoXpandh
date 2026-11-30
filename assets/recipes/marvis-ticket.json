@@ -1,0 +1,22 @@
+{
+  "process": "main",
+  "sample": 5,
+  "window_ms": 1000,
+  "head": 80,
+  "tail": 40,
+  "max_logs": 300,
+  "hooks": [
+    {
+      "class": "com.tencent.assistant.protocol.jce.Ticket",
+      "method": "<init>",
+      "mode": "args",
+      "when": { "i": 0, "contains": "5" },
+      "set": [
+        {
+          "i": 1,
+          "v": "hex:0d00010080__PLACEHOLDER__16002006"
+        }
+      ]
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 {
   "module": "DSHxpandh",
-  "version": "13.3.1",
+  "version": "13.4.0",
   "manifestVersion": 1,
   "summary": "给 App 打 Java 层 hook，六种活：抓明文、改参数、改返回值、注网页脚本、读 Cookie、调内部方法。整条链路在目标进程里跑，不重启 App 也能改配置；只对 LSPosed 勾选过的 App 生效，不碰 native 的 .so。遇到一个目标先看它在哪一层，Java 层用模块、native 用 shell —— 判断错了会白忙，详见 boundary。",
   "modes": [
@@ -110,6 +110,15 @@
       "covers": [
         "okhttp3.Request$Builder.header/addHeader",
         "com.tencent.assistant.beacon.xb.getUsKey"
+      ]
+    },
+    {
+      "id": "marvis-ticket",
+      "name": "替换 Marvis 票（csTicket）",
+      "when": "要验证票在服务端是否被接受，或替换 type=5 票做实验；hex 值要自己填",
+      "asset": "recipes/marvis-ticket.json",
+      "covers": [
+        "com.tencent.assistant.protocol.jce.Ticket.<init>"
       ]
     },
     {
@@ -351,7 +360,7 @@
       {
         "step": 4,
         "ask": "逻辑是不是在 .so 里（native 自校验、算法、常量）？",
-        "yes": "→ 用 shell，rizin/Ghidra 改指令",
+        "yes": "→ 用 shell 改指令，或 frida 运行时 hook",
         "no": "→ 下一步"
       },
       {
@@ -515,10 +524,20 @@
           "绕过反 hook 检测",
           "模块",
           "已写好，且更隐蔽"
+        ],
+        [
+          "看 native 运行时参数、密钥派生",
+          "frida",
+          "静态改指令看不出运行时值"
+        ],
+        [
+          "绕 native 反调试",
+          "frida",
+          "成功率看壳的版本"
         ]
       ]
     },
-    "rule": "一句话判断：这段逻辑能不能按「类名.方法名」找到？能找到 → 模块；只在 .so 里有 → shell。数据已经在文件里 → root 读，两者都不用。",
+    "rule": "一句话判断：这段逻辑能不能按「类名.方法名」找到？能找到 → 模块；只在 .so 里有 → shell 改指令或 frida hook；数据已经在文件里 → root 读，两者都不用。",
     "notCovered": [
       "加固壳的 native 反调试：能试，成功率看壳的版本",
       "TEE / 硬件密钥参与校验：拿不到就没法伪造",

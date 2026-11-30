@@ -30,7 +30,7 @@ Six modes, all runtime:
 | **cookie** | Read cookies (incl. HttpOnly) | Reuse sessions |
 | **call** | Invoke an internal method | Pull data without a trigger |
 
-Ships with **13 recipes** and **9 web scripts**, each toggleable. All scripts default to off.
+Ships with **15 recipes** and **9 web scripts**, each toggleable. All scripts default to off.
 
 ## Three WebView engines
 
@@ -73,6 +73,31 @@ Disable with `stealth.off` in the control directory — but **the honest boundar
 
 Native code reading `/proc/self/maps` directly, ART page-attribute checks, vaddr scans — Java cannot see or block those.
 Dedicated detectors (Holmes and similar) walk the native path and will still find traces. Stopping those needs a Zygisk module or kernel layer.
+
+## Working with frida
+
+Not a replacement — a division of labor: **the module owns the Java layer, frida owns the native layer.**
+Both can run on the same device.
+
+| What you need | Use |
+|---|---|
+| Read or change a Java method's arguments / return value | module |
+| Inject JS into an in-app WebView, read cookies | module |
+| Call an internal Java method | module |
+| Watch encryption and key derivation inside a `.so` | frida |
+| Hook native functions, dodge native anti-debug | frida |
+| Capture network traffic | tcpdump / mitmproxy |
+
+**Typical pairing**: use frida to find out which layer the logic lives in. If it lands in Java, write it down
+as a module recipe — from then on there is no PC, no frida-server, and the app keeps running normally.
+
+**Why running frida alone is awkward**: version churn (17.x needs frida-compile, 16.x reports
+`not a function` on Android 14+), `Java.use` can crash the app with SIGABRT, every session needs a PC
+plus adb forwarding, the hook dies when the app restarts, and both the listening port and the gadget in
+`/proc/self/maps` are detection signatures. None of that applies here: install once, tick the target app,
+a recipe change takes effect in about three seconds.
+
+**The module's own limit**: Java layer only. The real encryption inside a `.so` needs frida's native hook.
 
 ## Where the boundary is
 

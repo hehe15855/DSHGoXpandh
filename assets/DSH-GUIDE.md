@@ -163,7 +163,7 @@ dshxpandh_inject { pkg: "com.example.app", js: "document.title=\"hi\"" }
 1. 是一个 **Java 方法**吗？→ 是，用**模块**配配方
 2. 是**网页里的东西**（DOM/fetch/localStorage）？→ 是，用**模块**丢 .js
 3. 是**磁盘上的文件**（数据库/mmkv/prefs）？→ 都别用，**root 直接读**
-4. 逻辑在 **.so 里**？→ 用 **shell**，rizin/Ghidra 改指令
+4. 逻辑在 **.so 里**？→ 用 **shell**（rizin/Ghidra 改指令）或 **frida**（运行时 hook，见下一节）
 5. 是要看/改**网络包**？→ 用 **shell**，tcpdump/mitmproxy
 
 ### 对照表
@@ -175,6 +175,8 @@ dshxpandh_inject { pkg: "com.example.app", js: "document.title=\"hi\"" }
 | 改网页样子 / 去弹窗 | 模块 | .js 三秒生效 |
 | 读 App 存的某个值 | shell(root) | 文件里就有，不用注入 |
 | 改 .so 里的算法 | shell | 模块看不到 native |
+| 看 native 运行时参数、密钥派生 | frida | 静态改指令看不出运行时值 |
+| 绕 native 反调试 | frida | 成功率看壳的版本 |
 | 看 App 发了什么请求 | shell | tcpdump/mitmproxy 更直接 |
 | 去掉 APK 里的检测代码 | shell | 要重打包 |
 | 绕过反 hook 检测 | 模块 | 已写好，且比外部注入隐蔽 |
@@ -197,7 +199,34 @@ dshxpandh_inject { pkg: "com.example.app", js: "document.title=\"hi\"" }
 ### 一句话判断
 
 > 这段逻辑能不能按「类名.方法名」找到？
-> 能找到 → **模块**；只在 .so 里 → **shell**；数据已经在文件里 → **root 读**，两者都不用。
+> 能找到 → **模块**；只在 .so 里 → **shell 或 frida**；数据已经在文件里 → **root 读**，两者都不用。
+
+---
+
+## 和 frida 怎么配合
+
+模块管 Java 层，frida 管 native 层。两者不冲突，同一进程上可以同时挂。
+
+### 什么时候该上 frida
+
+- 要看的值只在 native 里产生（密钥派生、签名中间量）
+- 要改的指令在 .so 里，静态改不动或改完会崩
+- 要绕 native 层反调试（pthread / ptrace 检测）
+
+### 什么时候别上 frida（用模块更稳）
+
+- 只是看一个 Java 方法的入参/返回值 → 一行配方
+- 只是去掉某个判断 → `return` 模式
+- 只是要网页里的数据 → 注入 JS
+
+frida 的常见麻烦：版本兼容碎（17.x 要 frida-compile、16.x 对 Android 14+ 报错）、`Java.use` 可能直接 SIGABRT、
+每次要起 frida-server 连 adb、进程重启就掉、端口与 `maps` 本身是检测特征。
+
+### 配合的顺序
+
+1. **frida 定位**：先挂 native，看调用链和参数，确定逻辑落在哪一层
+2. **模块固化**：落点在 Java 层就写成配方；之后不用连电脑，App 照常用
+3. **仍要 native 就继续用 frida**：那种情况写在你的操作记录里，别硬塞配方（配不生效）
 
 > 完整结构化版本在 `capabilities.json` 的 `boundary` 字段，DSH 读那个就能自动选路。
 

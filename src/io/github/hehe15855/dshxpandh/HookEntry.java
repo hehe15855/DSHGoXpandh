@@ -38,7 +38,7 @@ public class HookEntry {
     private static final String SELF = "io.github.hehe15855.dshxpandh";
     /** 调试日志开关：从 prefs 的 debugLog 读，隐身开着也能输出日志 */
     private static boolean DEBUG_LOG = false;
-    private static final String VER = "v225";
+    private static final String VER = "v227";
     // 控制目录：统一为 /sdcard/DSHxpandh（单一目录，不做多候选）
     private static final String ROOT = pickRoot();
     private static String pickRoot() {
@@ -759,6 +759,26 @@ public class HookEntry {
         }
         final String key = cls + "." + mtd;
         int cnt = 0;
+        // method 写 "<init>" 时改 hook 全部构造器（用于 Ticket(byte, byte[]) 这类）
+        if ("<init>".equals(mtd)) {
+            try {
+                XpBridge.hookAllConstructors(c, new XpCallback() {
+                    @Override protected void beforeHookedMethod(XpParam p) {
+                        try {
+                            if ("args".equals(mode)) {
+                                if (whenMap != null && whenMap.size() > 0 && !matchWhen(p.getArgs(), whenMap)) return;
+                                if (when2Map != null && when2Map.size() > 0 && !matchWhen(p.getArgs(), when2Map)) return;
+                                applyArgs(pkg, key + "<init>", p, setList, sample, win);
+                            }
+                        } catch (Throwable t) {}
+                    }
+                });
+                emit(pkg, "ctor-hooked " + key);
+            } catch (Throwable t) {
+                emit(pkg, "ctor-err " + key + " " + t);
+            }
+            return;
+        }
         for (final Method m : c.getDeclaredMethods()) {
             if (!m.getName().equals(mtd)) continue;
             try {
@@ -913,7 +933,17 @@ public class HookEntry {
             if (old instanceof Byte) return Byte.valueOf(Byte.parseByte(v));
             if (old instanceof Float) return Float.valueOf(Float.parseFloat(v));
             if (old instanceof Double) return Double.valueOf(Double.parseDouble(v));
-            if (old instanceof byte[]) return v.getBytes("UTF-8");
+            if (old instanceof byte[]) {
+                // hex: 前缀——用于替换含 0x00 的二进制参数（票 / 密钥 / 密文）
+                if (v != null && v.length() > 4 && v.startsWith("hex:")) {
+                    String h = v.substring(4);
+                    int n2 = h.length() / 2;
+                    byte[] bb = new byte[n2];
+                    for (int i2 = 0; i2 < n2; i2++) bb[i2] = (byte) Integer.parseInt(h.substring(i2 * 2, i2 * 2 + 2), 16);
+                    return bb;
+                }
+                return v.getBytes("UTF-8");
+            }
             return v;
         } catch (Throwable t) { return v; }
     }

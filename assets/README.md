@@ -59,6 +59,25 @@ Android 上想改一个 App 的行为，常见做法是拆包、改 smali、重�
 
 注入时机是页面加载 + 每 12 秒兜底重注入，页面重渲染后效果不会丢。
 
+## 和 frida 怎么配合
+
+分工，不是替代：**模块管 Java 层，frida 管 native 层**，同一台机器上可以同时开着。
+
+| 要做的事 | 用谁 |
+|---|---|
+| 看/改 Java 方法的参数和返回值 | 模块 |
+| 往网页注入 JS、读 Cookie | 模块 |
+| 调 App 内部的 Java 方法 | 模块 |
+| 看 .so 里的加密与密钥派生 | frida |
+| hook native、绕 native 反调试 | frida |
+| 抓网络包 | tcpdump / mitmproxy |
+
+**常见配合**：先用 frida 摸清逻辑在哪一层；落点在 Java 层就写成模块配方——之后不用连电脑、不用起 frida-server，App 照常用。
+
+**frida 单独用的麻烦**：版本兼容碎（17.x 要 frida-compile、16.x 对 Android 14+ 报 `not a function`）、
+`Java.use` 可能直接把 App 打崩（SIGABRT）、每次都要起 frida-server 连 adb、进程重启就掉，
+而且监听端口和 `maps` 里的 gadget 本身就是检测特征。这些在模块这里都没有。
+
 ## 能力分界：哪件事该谁做
 
 模块只管 **Java 层**。判断错了会白忙——Java 层的事用反汇编改文件是弯路，native 的事配配方永远不生效。
@@ -253,7 +272,7 @@ src/…/AppPickerDialog.java  应用选择器
 src/…/ProbeService.java     探针服务
 src/…/CookieVault.java      Cookie 解密（v10 / 明文 / v20 检测）
 assets/scripts/             内置脚本（9 个）
-assets/recipes/             内置配方（13 个）
+assets/recipes/             内置配方（15 个）
 assets/capabilities.json    能力清单 + 能力分界（助手读这个）
 assets/DSH-GUIDE.md         给助手的接口说明
 module.prop                 LSPosed / Magisk 模块信息
