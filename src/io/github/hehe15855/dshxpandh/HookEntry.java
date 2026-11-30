@@ -38,7 +38,7 @@ public class HookEntry {
     private static final String SELF = "io.github.hehe15855.dshxpandh";
     /** 调试日志开关：从 prefs 的 debugLog 读，隐身开着也能输出日志 */
     private static boolean DEBUG_LOG = false;
-    private static final String VER = "v228";
+    private static final String VER = "v242";
     // 控制目录：统一为 /sdcard/DSHxpandh（单一目录，不做多候选）
     private static final String ROOT = pickRoot();
     private static String pickRoot() {
@@ -153,6 +153,14 @@ public class HookEntry {
         }
     }
 
+    /**
+     * 目标进程调 provider 报过一次「Unknown authority」，这条路在这台机器上就彻底不通了 ——
+     * Android 11+ 的包可见性：目标 App 的 manifest 没声明我们，它压根看不见我们的 provider，
+     * 这跟我们有没有注册无关（manifest 里是注册了的）。
+     * 记下来，以后不再每次去撞：省 Binder 调用，也省掉每秒一条的错误日志。
+     */
+    private static volatile boolean CFG_PROVIDER_DEAD = false;
+
     /** 已经起过心跳的包，避免同一进程重复起线程 */
     private static final java.util.Set<String> BEATING = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
@@ -188,6 +196,23 @@ public class HookEntry {
      */
     /** 从模块的配置通道一次取回全部启用脚本；通道不可用返回 null（调用方回落扫目录） */
     private static java.util.Map<String, String> scriptsFromPrefs() {
+        // ① 远程 prefs：脚本本来就存在模块私有目录的 prefs 里，框架直接映射给本进程读。
+        //    不走 ContentProvider —— 那条路被 Android 11 的包可见性挡死了（目标 App 看不见我们）。
+        //    xsp 只能按键读，所以模块侧额外维护了一个 scriptIndex 键当目录。
+        try {
+            String idx = xspStr("scriptIndex");
+            if (idx != null) {
+                java.util.Map<String, String> m = new java.util.LinkedHashMap<String, String>();
+                for (String nm : idx.split("\\|")) {
+                    if (nm.length() == 0) continue;
+                    String js = xspStr("script:" + nm);
+                    if (js != null && js.length() > 0) m.put(nm, js);
+                }
+                emit("cfg", "scripts-xsp " + m.size());
+                return m;
+            }
+        } catch (Throwable t) { }
+        // ② provider 兜底（老版本模块 App 没写索引键时）
         try {
             android.content.Context ctx = XpBridge.currentApplication();
             if (ctx == null) { emit("cfg", "prefs-no-ctx"); return null; }
@@ -202,7 +227,15 @@ public class HookEntry {
             emit("cfg", "prefs-ok " + m.size());
             return m;
         } catch (Throwable t) {
-            emit("cfg", "prefs-err " + t.getClass().getSimpleName() + ":" + t.getMessage());
+            String msg = String.valueOf(t.getMessage());
+            if (msg.indexOf("Unknown authority") >= 0) {
+                if (!CFG_PROVIDER_DEAD) {
+                    CFG_PROVIDER_DEAD = true;
+                    emit("cfg", "provider 不可达（Android 11+ 包可见性：目标 App 看不见我们），改用远程 prefs");
+                }
+            } else {
+                emit("cfg", "prefs-err " + t.getClass().getSimpleName() + ":" + msg);
+            }
             return null;
         }
     }
@@ -283,6 +316,7 @@ public class HookEntry {
      */
     /** 走 provider 取一个布尔开关。目标进程拿不到 /sdcard 文件，但 Binder 调用可用。 */
     private static Boolean prefsCallBool(String method, String arg) {
+        if (CFG_PROVIDER_DEAD) return null;
         try {
             android.content.Context ctx = XpBridge.currentApplication();
             if (ctx == null) return null;
@@ -296,6 +330,7 @@ public class HookEntry {
     }
 
     private static String prefsCallStr(String method, String arg) {
+        if (CFG_PROVIDER_DEAD) return null;
         try {
             android.content.Context ctx = XpBridge.currentApplication();
             if (ctx == null) return null;
@@ -304,7 +339,10 @@ public class HookEntry {
                     method, arg, null);
             if (b == null) return null;
             return b.getString("v");
-        } catch (Throwable t) { return null; }
+        } catch (Throwable t) {
+            if (String.valueOf(t.getMessage()).indexOf("Unknown authority") >= 0) CFG_PROVIDER_DEAD = true;
+            return null;
+        }
     }
 
     /**
@@ -466,6 +504,17 @@ public class HookEntry {
      * 文件只作最后兜底，不再优先 —— 目标进程常读不到 /sdcard，那是最不可靠的一层。
      */
     private static boolean switchOn(String key, String filePath, boolean defaultVal) {
+        // ① 先问框架的远程 prefs：数据就在模块私有目录那份 xml 里，由框架直接映射给本进程，
+        //    既不依赖模块 App 活着，也不走 ContentProvider（那条路的 authority 常年报 Unknown）。
+        //    盘上不会多出任何副本 —— 这才是开关状态该待的地方。
+        try {
+            String xv = xspStr(key);
+            if ("1".equals(xv)) { LAST_KNOWN.put(key, Boolean.TRUE); return true; }
+            if ("0".equals(xv)) { LAST_KNOWN.put(key, Boolean.FALSE); return false; }
+            // 远程 prefs 没给值，正常（只有写过的键才在）。真给不出时才记一笔，
+            // 免得正常路径也刷日志。
+        } catch (Throwable t) { emit("cfg", "sw:" + key + " xsp-err " + t.getClass().getSimpleName()); }
+        // ② 再走 provider（模块 App 活着时最直接）
         try {
             String sv = prefsCallStr("getStr", key);
             if ("1".equals(sv)) { LAST_KNOWN.put(key, Boolean.TRUE); return true; }
@@ -476,12 +525,28 @@ public class HookEntry {
             if (bv != null) { LAST_KNOWN.put(key, bv); return bv.booleanValue(); }
         } catch (Throwable t) { }
         Boolean last = LAST_KNOWN.get(key);
-        if (last != null) return last.booleanValue();
+        if (last != null) {
+            // 两条活路都没给答案，退到本进程上次读到的真实值。
+            // 这条日志说明「provider 和远程 prefs 这次都没通」—— 排查时就看它。
+            emit("cfg", "sw:" + key + " fallback-cache=" + last);
+            return last.booleanValue();
+        }
         if (filePath != null) {
             try { if (new File(filePath).exists()) { LAST_KNOWN.put(key, Boolean.TRUE); return true; } } catch (Throwable t) { }
         }
         return defaultVal;
     }
+    /**
+     * 按 App 的注入开关：界面上「可注入的 App」那张列表拨的就是它。
+     * 存的是「关」，所以取反：读到关＝这个进程一行 hook 都不装。
+     * 读法跟隐身同一套（provider → 上次值 → 标记文件），没有记录就是开。
+     */
+    private static boolean pkgSwitchOn(String pkg) {
+        // 只走 provider 问模块 App 的 prefs（那在私有目录里）。
+        // 不再看 /sdcard 上的标记文件：公共目录谁都能读，等于把「关了哪些 App」摆在外面。
+        return !switchOn("inj_" + pkg, null, false);
+    }
+
     private static boolean stealthOn() {
         // 调试日志开关走文件：控制目录里有 debug 这个文件就输出日志。
         // 不走 prefs —— XSharedPreferences 在目标进程读不到（apexdata 路径），provider 也可能失败。
@@ -496,6 +561,12 @@ public class HookEntry {
             // 文件那套有三个硬伤：① 目标进程常读不到（属主/权限）② 卸载重装会丢 ③ 两边可能各写一边。
             // provider 是同一台机器上的 Binder 调用，不受文件权限影响，也不会因为清缓存而消失。
             // 主路径：字符串 "1"/"0"（界面与插件都写这个，provider 会把老布尔值转成 1/0）
+            // 先问框架的远程 prefs —— 不走 ContentProvider，不受包可见性影响
+            try {
+                String xv = xspStr("stealth");
+                if ("1".equals(xv)) { LAST_KNOWN_STEALTH = Boolean.TRUE; return true; }
+                if ("0".equals(xv)) { LAST_KNOWN_STEALTH = Boolean.FALSE; return false; }
+            } catch (Throwable t) { }
             try {
                 String sv = prefsCallStr("getStr", "stealth");
                 if ("1".equals(sv)) { LAST_KNOWN_STEALTH = Boolean.TRUE; return true; }
@@ -551,6 +622,14 @@ public class HookEntry {
         try {
             if (pkg == null || cl == null) return;
             emit(pkg, "handlePackage enter proc=" + procName);
+            // 用户在这个 App 上把注入关了：整条链都不走，连隐身和心跳也不做。
+            // 说了「不注入这个 App」，就该真的什么都不发生 —— 不然界面和现实又对不上。
+            boolean pkgOn = true;
+            try { pkgOn = pkgSwitchOn(pkg); } catch (Throwable tp) { }
+            if (!pkgOn) {
+                emit(pkg, "skip：界面里关掉了这个 App 的注入");
+                return;
+            }
             // 隐身必须在任何 return 之前装：
             //   检测器会跑在 :push / :downloads / :sandbox 这些子进程里，
             //   而下面的 process=main 过滤会让子进程提前返回 —— 那样子进程就完全没隐身了。

@@ -88,6 +88,8 @@ public class SettingsActivity extends Activity {
     }
 
     TextView statusLabel, foot, dotDot, bannerHead, bannerBody, bannerIcon;
+    /** 注入通道卡里那行「已注入的进程 App」 */
+    TextView injList;
     TextView rootAuthHint, rootPathHint, rootLspHint, modList, healthHint, cmdHint;
     LinearLayout cmdBox;
     LinearLayout scopeBox;
@@ -245,8 +247,12 @@ public class SettingsActivity extends Activity {
         } catch (Throwable t) { return false; }
     }
 
-    /** 心跳超过这个时间没刷新，就当那个进程已经不在了（HookEntry 每 60 秒刷一次） */
-    static final long ALIVE_FRESH_MS = 3 * 60_000L;
+    /**
+     * 心跳超过这个时间没刷新，就当那个进程已经不在了（HookEntry 每 60 秒刷一次）。
+     * 别设太短：Android 会把后台 App 冻结，被冻住的进程线程停了、心跳也跟着停，
+     * 3 分钟窗宽时「刚还在跑」的证据会被判成「没有证据」，界面只剩一个问号。
+     */
+    static final long ALIVE_FRESH_MS = 15 * 60_000L;
 
     /**
      * 读 HookEntry 留下的 alive-<pkg>，只认最近有心跳的。
@@ -278,6 +284,45 @@ public class SettingsActivity extends Activity {
             }
         } catch (Throwable t) {}
         return sb.toString();
+    }
+
+    /** 包名换成给人看的应用名；没装就直说，别让人对着一串英文猜 */
+    String appLabel(String pkg) {
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            android.content.pm.ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+            CharSequence lb = pm.getApplicationLabel(ai);
+            if (lb != null && lb.length() > 0) return lb.toString();
+        } catch (Throwable t) { }
+        return pkg + "（未安装）";
+    }
+
+    /**
+     * 这个 App 的注入是不是被关掉了（默认开）。
+     * 只认模块自己的 prefs —— 那在 App 私有目录里，别的进程只能经 provider 问，盘上找不到。
+     * 早先还在 /sdcard 放了个标记文件做兜底，那是公共目录，等于把「你关了哪个 App」写在明面上。
+     */
+    boolean injOff(String pkg) {
+        try {
+            return "1".equals(getSharedPreferences(DshxpandhProvider.PREFS, 0).getString("inj_" + pkg, null));
+        } catch (Throwable t) { }
+        return false;
+    }
+
+    /**
+     * 写「这个 App 不注入」。两条都写：
+     *   ① prefs —— 目标进程走 provider 问得到，最可靠
+     *   ② 标记文件 —— provider 偶发不通时兜底（HookEntry 的 switchOn 会落到文件）
+     */
+    /**
+     * 记「这个 App 不注入」。只写模块私有目录的 prefs，一行一个键：inj_<包名> = 1/0。
+     * 目标进程靠 provider（Binder）问得到，不需要盘上有一份，也不会被人翻 /sdcard 看见。
+     */
+    void setInjOff(String pkg, boolean off) {
+        try {
+            getSharedPreferences(DshxpandhProvider.PREFS, 0).edit()
+                    .putString("inj_" + pkg, off ? "1" : "0").commit();
+        } catch (Throwable t) { }
     }
 
     /**
@@ -1081,6 +1126,9 @@ public class SettingsActivity extends Activity {
                                     if (!ok) { toast("移除失败：没有 Root 权限"); return; }
                                     lastScopes = now;
                                     lastScopeRendered = null;
+                                    // 用户亲手删的，记忆要跟着变精确 —— 否则下次「自动恢复」
+                                    // 会把这个刚被移除的 App 又塞回去。
+                                    rememberScopes(now);
                                     rebuildScopeRows();
                                     toast("已移出作用域，重启 " + p + " 后生效");
                                 }
@@ -1112,8 +1160,19 @@ public class SettingsActivity extends Activity {
      */
     String restoreScopesIfLost() {
         String now = rootScopes();
-        if (now.length() > 0) { rememberScopes(now); return now; }
         String last = rememberedScopes();
+        if (now.length() > 0) {
+            // 手里有活先记下来，但记的是「现在 ∪ 记忆」的并集，不是拿现在覆盖记忆。
+            // 以前是直接覆盖 —— 你在 LSPosed 里新勾的 App 只要没被模块读到过一次，
+            // 碰上重装把作用域清空，就再也回不来了（Marvis 就是这么丢的）。
+            java.util.LinkedHashSet<String> all = new java.util.LinkedHashSet<String>();
+            for (String s : last.split(",")) { String q = s.trim(); if (q.length() > 0) all.add(q); }
+            for (String s : now.split(",")) { String q = s.trim(); if (q.length() > 0) all.add(q); }
+            StringBuilder sb = new StringBuilder();
+            for (String s : all) { if (sb.length() > 0) sb.append(", "); sb.append(s); }
+            rememberScopes(sb.toString());
+            return now;
+        }
         if (last.length() == 0) return now;
         int fixed = 0;
         for (String raw : last.split(",")) {
@@ -1393,6 +1452,21 @@ public class SettingsActivity extends Activity {
             }
         });
         r1.addView(sw);
+        // 已注入的进程 App：谁真的被 hook 了，直接摆在这一卡里，
+        // 不用回头去状态条那行长字里找
+        TextView injHead = new TextView(this);
+        injHead.setText("已注入的进程 App");
+        injHead.setTextSize(12);
+        injHead.setTextColor(SUB);
+        injHead.setPadding(0, dp(14), 0, dp(4));
+        c1.addView(injHead);
+        injList = new TextView(this);
+        injList.setTextSize(12);
+        injList.setTextColor(TXT);
+        injList.setTypeface(Typeface.MONOSPACE);
+        injList.setLineSpacing(dp(3), 1f);
+        c1.addView(injList);
+        buildInjectableList(c1);
 
         LinearLayout c2 = card(root, "能力", "六种 hook 模式，可单独开关");
         // 从 capabilities.json 的 modes 渲染；读不到才用兜底，保证任何情况都能用
@@ -2122,6 +2196,101 @@ public class SettingsActivity extends Activity {
         markRootOnly(add);
         markRootOnly(rf);
         ckRefreshScope(tv);
+    }
+
+    /**
+     * 可注入的 App：列作用域里的那些，每个一个开关。
+     * 关掉＝模块不再往这个 App 装任何东西（HookEntry 进进程时就看这一眼），
+     * 不用去 LSPosed 改作用域，也不影响别的 App。
+     */
+    void buildInjectableList(final LinearLayout host) {
+        TextView head = new TextView(this);
+        head.setText("可注入的 App");
+        head.setTextSize(12);
+        head.setTextColor(SUB);
+        head.setPadding(0, dp(16), 0, dp(2));
+        host.addView(head);
+        final TextView hint = new TextView(this);
+        hint.setText("正在读作用域…");
+        hint.setTextSize(11);
+        hint.setTextColor(SUB);
+        hint.setLineSpacing(dp(2), 1f);
+        host.addView(hint);
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(6), 0, 0);
+        host.addView(box);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final String sc = rootScopes();
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { renderInjectable(box, hint, sc); }
+                });
+            }
+        }, "dshxpandh-inj-pick").start();
+    }
+
+    void renderInjectable(LinearLayout box, TextView hint, String scopes) {
+        box.removeAllViews();
+        java.util.List<String> pkgs = new java.util.ArrayList<String>();
+        if (scopes != null) {
+            for (String s : scopes.split(",")) {
+                String p = s.trim();
+                if (p.length() > 0) pkgs.add(p);
+            }
+        }
+        if (pkgs.isEmpty()) {
+            hint.setText("作用域是空的。先去「密钥」页把浏览器加进来，或者到 LSPosed 里给本模块勾选目标 App。");
+            return;
+        }
+        int offN = 0;
+        for (String p : pkgs) if (injOff(p)) offN++;
+        hint.setText("作用域里 " + pkgs.size() + " 个，已关 " + offN
+                + " 个。关掉的那个 App 不再注入任何东西，改完要重启它才生效。");
+        for (final String pkg : pkgs) {
+            LinearLayout r = row(box);
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            TextView t1 = new TextView(this);
+            t1.setText(appLabel(pkg));
+            t1.setTextSize(13);
+            t1.setTextColor(TXT);
+            TextView t2 = new TextView(this);
+            t2.setText(pkg);
+            t2.setTextSize(10);
+            t2.setTextColor(SUB);
+            col.addView(t1);
+            col.addView(t2);
+            r.addView(col, new LinearLayout.LayoutParams(0, -2, 1f));
+            final Switch s = new Switch(this);
+            s.setChecked(!injOff(pkg));
+            s.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                public void onCheckedChanged(CompoundButton v, boolean checked) {
+                    setInjOff(pkg, !checked);
+                    final String label = appLabel(pkg);
+                    // 开关只在目标进程启动那一刻读一次，所以拨完必须让它重来一遍。
+                    // 有 root 就直接停掉它，别让人再手动去点——这就是「选完就生效」。
+                    if (!rootVerified) {
+                        toast((checked ? "已打开 " : "已关掉 ") + label + " 的注入，重启它才生效（没有 Root，没法替你重启）");
+                        return;
+                    }
+                    toast((checked ? "已打开 " : "已关掉 ") + label + " 的注入，正在重启它…");
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            final String out = runRoot("am force-stop " + pkg + " && echo OK", 5000L);
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    toast(out != null && out.contains("OK")
+                                            ? "已生效：" + label + " 下次打开就是新设置"
+                                            : "配置写好了，但没能重启 " + label + "，手动关掉它一次即可");
+                                }
+                            });
+                        }
+                    }, "dshxpandh-inj-restart").start();
+                }
+            });
+            r.addView(s);
+        }
     }
 
     boolean isInstalled(String pkg) {
@@ -3041,6 +3210,26 @@ public class SettingsActivity extends Activity {
         // 故意什么都不做。
     }
 
+    /**
+     * 维护脚本索引键 scriptIndex = "a.js|b.js"。
+     * 目标进程只能按键读远程 prefs（没法枚举），所以得单独给它一份目录。
+     * 脚本正文本来就在私有 prefs 里（script:<名字>），这里只是补个索引。
+     */
+    void refreshScriptIndex() {
+        try {
+            android.content.SharedPreferences p = getSharedPreferences(DshxpandhProvider.PREFS, 0);
+            StringBuilder sb = new StringBuilder();
+            for (String k : p.getAll().keySet()) {
+                if (k == null || !k.startsWith("script:")) continue;
+                String nm = k.substring(7);
+                if (nm.length() == 0) continue;
+                if (sb.length() > 0) sb.append('|');
+                sb.append(nm);
+            }
+            p.edit().putString("scriptIndex", sb.toString()).apply();
+        } catch (Throwable t) { }
+    }
+
     void writeScript(String name, String js) {
         // 优先级按「谁能真的读到来排」：
         //   ① prefs —— 目标 App 通过 provider(Binder) 读，不受 /sdcard 权限影响，最可靠
@@ -3061,13 +3250,18 @@ public class SettingsActivity extends Activity {
         // prefs 成功时它还能当外部可编辑的副本。
         boolean dirOk = false;
         try {
-            File d = new File(SCRIPTS);
-            if (!d.exists()) d.mkdirs();
-            FileOutputStream fo = new FileOutputStream(new File(d, name), false);
-            fo.write(js.getBytes("UTF-8"));
-            fo.close();
-            dirOk = true;
+            // 隐身开着就只在 prefs 里存一份 —— 目标进程已经能走远程 prefs 读到它，
+            // 再往 /sdcard 落一份等于自己把脚本摊在明面上。
+            if (!stealthOn()) {
+                File d = new File(SCRIPTS);
+                if (!d.exists()) d.mkdirs();
+                FileOutputStream fo = new FileOutputStream(new File(d, name), false);
+                fo.write(js.getBytes("UTF-8"));
+                fo.close();
+                dirOk = true;
+            }
         } catch (Throwable t) { }
+        refreshScriptIndex();
         refresh();
         if (ok) toast("已加入 " + name + (dirOk ? "（配置 + 目录）" : "（配置里；目录写不进）"));
         else if (dirOk) toast("配置写入失败(" + err + ")，已放到 scripts/ 目录");
@@ -3335,6 +3529,7 @@ public class SettingsActivity extends Activity {
                             new File(new File(SCRIPTS), n).delete();
                             new File(new File(SCRIPTS), n + ".off").delete();
                         } catch (Throwable t) { }
+                        refreshScriptIndex();
                         rebuildScripts();
                         toast(ok ? "已删除 " + n + "（不可恢复）" : "删不掉：" + n);
                     }
@@ -3467,6 +3662,17 @@ public class SettingsActivity extends Activity {
                     boolean isCmd = (name.startsWith("c-") && name.endsWith(".bin"))
                             || (name.startsWith("cmd-") && name.endsWith(".json"));
                     boolean isDoc = name.endsWith(".md") || name.equals("dshxpandh-clean.sh");
+                    // 脚本与能力开关的主副本都在 prefs 里，盘上这份只是给人看的副本，
+                    // 隐身模式下它就是最扎眼的痕迹，一起清掉。
+                    boolean isScriptDir = name.equals("scripts") || name.equals("abilities");
+                    if (isScriptDir) {
+                        try {
+                            File sub = new File(d, name);
+                            File[] kids = sub.listFiles();
+                            if (kids != null) for (File k : kids) { try { if (k.delete()) n++; } catch (Throwable t) { } }
+                        } catch (Throwable t) { }
+                        continue;
+                    }
                     if (!isCmd && !isDoc) continue;
                     try { if (new File(d, name).delete()) n++; } catch (Throwable t) { }
                 }
@@ -3957,8 +4163,11 @@ public class SettingsActivity extends Activity {
                 // LSPosed 的库是 WAL 模式，数据可能全在 -wal 里；缺 -shm 时 SQLite 打不开，
                 // 表现就是三处「读配置库失败」。三个文件必须一起拷。
                 + "cp /data/adb/lspd/config/modules_config.db-shm " + dst + "-shm 2>/dev/null; "
-                + "chown " + uid + ":" + uid + " " + dst + " 2>/dev/null; "
-                + "chmod 600 " + dst + " 2>/dev/null; echo OK";
+                // 三个文件都得换成 App 自己的：WAL 模式下 SQLite 就算只读打开，也要读写 -shm。
+                // 以前只 chown 主库，-wal / -shm 还是 root:600，App 一打开就失败 ——
+                // 于是库明明写着 enabled=1，界面照样说「读不到配置库」。
+                + "chown " + uid + ":" + uid + " " + dst + " " + dst + "-wal " + dst + "-shm 2>/dev/null; "
+                + "chmod 600 " + dst + " " + dst + "-wal " + dst + "-shm 2>/dev/null; echo OK";
         Process p = null;
         try {
             p = Runtime.getRuntime().exec(new String[] { "su", "-c", cmd });
@@ -3980,20 +4189,57 @@ public class SettingsActivity extends Activity {
             while (System.currentTimeMillis() < end) {
                 try { p.exitValue(); break; } catch (Throwable nr) { try { Thread.sleep(50L); } catch (Throwable s) { break; } }
             }
-            try { if (p.exitValue() != 0) return null; } catch (Throwable t) { p.destroy(); return null; }
-            if (!sb.toString().contains("OK")) return null;
+            try {
+                if (p.exitValue() != 0) { diagToCtrl("rootEnabled su-exit=" + p.exitValue()); return null; }
+            } catch (Throwable t) { p.destroy(); diagToCtrl("rootEnabled su-timeout（su 弹窗没点，或授权被撤）"); return null; }
+            if (!sb.toString().contains("OK")) { diagToCtrl("rootEnabled no-OK out=" + sb.toString().trim()); return null; }
         } catch (Throwable t) {
             if (p != null) { try { p.destroy(); } catch (Throwable t2) { } }
             return null;
         }
         android.database.sqlite.SQLiteDatabase db = null;
         android.database.Cursor c = null;
+        StringBuilder diag = new StringBuilder();
         try {
             db = android.database.sqlite.SQLiteDatabase.openDatabase(dst, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY);
-            c = db.rawQuery("select enabled from modules_state where module_pkg_name=?", new String[] { getPackageName() });
-            if (c.moveToFirst()) return c.getInt(0) == 1;
-            return Boolean.FALSE;   // 表里没有这一行 = 没启用
+            // 表名跟着 LSPosed 版本走：老版叫 modules，新版叫 modules_state。
+            // 只认一个名字时，撞上另一套 schema 整条路就断了，界面只剩「读不到」——
+            // 明明开着却在问「激活没有」，就是这么来的。所以两套都试。
+            String[] tables = { "modules_state", "modules" };
+            boolean schemaOk = false;
+            for (String tbl : tables) {
+                try {
+                    c = db.rawQuery("select enabled from " + tbl + " where module_pkg_name=?", new String[] { getPackageName() });
+                    schemaOk = true;   // 这条 SQL 没炸，说明这张表就是当前版本的表
+                    if (c.moveToFirst()) {
+                        boolean on = c.getInt(0) == 1;
+                        diag.append("hit@").append(tbl).append("=").append(on);
+                        return on;
+                    }
+                    diag.append("no-row@").append(tbl).append(" ");
+                } catch (Throwable t) {
+                    diag.append("miss@").append(tbl).append(" ");
+                } finally {
+                    try { if (c != null) c.close(); } catch (Throwable t) { }
+                    c = null;
+                }
+            }
+            if (schemaOk) {
+                // 表结构对得上、但没有这一行 = 模块没登记进库，那就是没启用
+                diag.append("not-registered");
+                return Boolean.FALSE;
+            }
+            // 两套名字都对不上，把库里真实的表名捞出来，下次照着改
+            try {
+                android.database.Cursor m = db.rawQuery("select name from sqlite_master where type='table'", null);
+                StringBuilder tn = new StringBuilder();
+                while (m.moveToNext()) { if (tn.length() > 0) tn.append(","); tn.append(m.getString(0)); }
+                m.close();
+                diag.append("tables=").append(tn);
+            } catch (Throwable t) { diag.append("tables-err=").append(t.getMessage()); }
+            return null;
         } catch (Throwable t) {
+            diag.append("open-err=").append(t.getClass().getSimpleName()).append(":").append(t.getMessage());
             return null;
         } finally {
             try { if (c != null) c.close(); } catch (Throwable t) { }
@@ -4004,7 +4250,24 @@ public class SettingsActivity extends Activity {
             try { new File(dst).delete(); } catch (Throwable t) { }
             try { new File(dst + "-wal").delete(); } catch (Throwable t) { }
             try { new File(dst + "-shm").delete(); } catch (Throwable t) { }
+            diagToCtrl("rootEnabled " + diag.toString().trim());
         }
+    }
+
+    /**
+     * 把一次诊断结果落进控制目录（/sdcard/DSHxpandh/rootread.txt）。
+     * 为什么不写 App 私有目录：那里只有 App 自己能读，出问题时人在外面什么也看不到。
+     * 只记表名和错误消息，不碰模块作用域之类的内容。
+     */
+    static void diagToCtrl(String line) {
+        try {
+            File f = new File(CTRL, "rootread.txt");
+            if (f.length() > 20000L) { try { f.delete(); } catch (Throwable t) { } }
+            String ts = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date());
+            FileOutputStream fo = new FileOutputStream(f, true);
+            fo.write((ts + "  " + line + "\n").getBytes("UTF-8"));
+            fo.close();
+        } catch (Throwable t) { }
     }
 
     /**
@@ -4370,30 +4633,52 @@ public class SettingsActivity extends Activity {
         return sb.toString();
     }
 
-    /** 读本模块当前的作用域包名，逗号分隔；读不到返回空串 */
-    String rootScopes() {
+    /**
+     * 读本模块当前的作用域包名，逗号分隔；读不到返回空串。
+     * synchronized：这个函数既拷库又删副本，界面启动时有两处会同时调它
+     * （注入通道的列表和「密钥」页的作用域卡），并发时后一个会撞上「文件刚被删」，
+     * 直接抛 SQLiteCantOpenDatabase，界面就渲染成「作用域是空的」。
+     */
+    synchronized String rootScopes() {
         File dir = getFilesDir();
         try { dir.mkdirs(); } catch (Throwable t) { }
         String dst = new File(dir, "lspd_scope.db").getAbsolutePath();
         String uid = String.valueOf(android.os.Process.myUid());
-        String pull = runRoot("cp /data/adb/lspd/config/modules_config.db " + dst
-                + " && chown " + uid + ":" + uid + " " + dst + " && chmod 600 " + dst + " && echo OK", 6000L);
-        if (pull == null || !pull.contains("OK")) return "";
+        // 三个文件必须一起拷、一起换属主：LSPosed 的作用域增删先落 WAL，
+        // 只拷主库会读到旧快照 —— 表现就是「LSPosed 里勾了 6 个，这里只认 4 个」。
+        String pull = runRoot("rm -f " + dst + " " + dst + "-wal " + dst + "-shm; "
+                + "cp /data/adb/lspd/config/modules_config.db " + dst + " && "
+                + "cp /data/adb/lspd/config/modules_config.db-wal " + dst + "-wal 2>/dev/null; "
+                + "cp /data/adb/lspd/config/modules_config.db-shm " + dst + "-shm 2>/dev/null; "
+                + "chown " + uid + ":" + uid + " " + dst + " " + dst + "-wal " + dst + "-shm 2>/dev/null; "
+                + "chmod 600 " + dst + " " + dst + "-wal " + dst + "-shm 2>/dev/null; echo OK", 6000L);
+        if (pull == null || !pull.contains("OK")) {
+            diagToCtrl("rootScopes pull失败 out=" + pull);
+            return "";
+        }
         android.database.sqlite.SQLiteDatabase db = null;
         android.database.Cursor c = null;
         StringBuilder sb = new StringBuilder();
+        int rows = 0;
         try {
             db = android.database.sqlite.SQLiteDatabase.openDatabase(dst, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY);
             c = db.rawQuery("select app_pkg_name from scope where module_pkg_name=?", new String[] { getPackageName() });
             while (c.moveToNext()) {
+                rows++;
                 if (sb.length() > 0) sb.append(", ");
                 sb.append(c.getString(0));
             }
+            diagToCtrl("rootScopes ok rows=" + rows + " size=" + new File(dst).length());
         } catch (Throwable t) {
+            diagToCtrl("rootScopes 读库失败 " + t.getClass().getSimpleName() + ":" + t.getMessage()
+                    + " size=" + new File(dst).length());
             return "";
         } finally {
             try { if (c != null) c.close(); } catch (Throwable t) { }
             try { if (db != null) db.close(); } catch (Throwable t) { }
+            try { new File(dst).delete(); } catch (Throwable t) { }
+            try { new File(dst + "-wal").delete(); } catch (Throwable t) { }
+            try { new File(dst + "-shm").delete(); } catch (Throwable t) { }
         }
         return sb.toString();
     }
@@ -4719,11 +5004,14 @@ public class SettingsActivity extends Activity {
         // 界面还是一片绿——那就是在撒谎。
         boolean explicitlyOff = rootV != null && !rootV.booleanValue();
         boolean explicitlyOn = rootV != null && rootV.booleanValue();
-        boolean injectEvidence = svcActive || lspActive()
+        // 目标进程的心跳同样算注入证据：alive-<pkg> 是模块自己写在目标进程里的，
+        // 有它就说明 hook 真跑过。读不到配置库时，这是手上最硬的一条证据，
+        // 以前没算进来，于是浏览器明明在被 hook，界面还在问「到底激活没有」。
+        boolean targetOk = alive.length() > 0;
+        boolean injectEvidence = svcActive || lspActive() || targetOk
                 || (probed ? lastProbeInjected : (pFresh || probeCached()));
         boolean unknown = !explicitlyOn && !explicitlyOff && !injectEvidence;
         boolean lspOk = explicitlyOn || (!explicitlyOff && injectEvidence);
-        boolean targetOk = alive.length() > 0;
         boolean connected = lspOk;
         // Root 只是增强：没它 hook 照常跑，少了"直读配置"和"一键开 LSPosed"而已
         boolean hasRoot = rootVerified;
@@ -4794,6 +5082,17 @@ public class SettingsActivity extends Activity {
            .append(" · 隐身 ").append(stealthOn() ? "开" : "关")
            .append(" · 存储 ").append(hasAllFiles() ? "有" : "未授予");
         bannerBody.setText(sb2.toString());
+        // 注入通道卡里那行：有就一行一个列出来，没有就直说没有
+        if (injList != null) {
+            String al = aliveList();
+            if (al.length() == 0) {
+                injList.setText("现在没有 App 被注入。打开作用域里的 App，它的包名会出现在这里。");
+                injList.setTextColor(SUB);
+            } else {
+                injList.setText(al.replace("、", "\n"));
+                injList.setTextColor(TXT);
+            }
+        }
         refreshRootPage();
     }
 
