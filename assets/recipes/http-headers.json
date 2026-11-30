@@ -1,0 +1,20 @@
+{
+ "process": "main",
+ "sample": 20,
+ "window_ms": 500,
+ "head": 400,
+ "tail": 200,
+ "max_logs": 20000,
+ "hooks": [
+  {
+   "class": "okhttp3.Request$Builder",
+   "method": "header",
+   "mode": "log"
+  },
+  {
+   "class": "okhttp3.Request$Builder",
+   "method": "addHeader",
+   "mode": "log"
+  }
+ ]
+}

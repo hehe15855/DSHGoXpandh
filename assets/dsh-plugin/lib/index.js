@@ -441,7 +441,7 @@ export function apply(ctx) {
 
   safeRegister({
     name: 'dshxpandh_logs',
-    description: '读模块 emit 的结果行（hooked / IN / OUT / OVR / ACT / js-attach / ready）。模块不落盘，从 lspd 模块日志读。',
+    description: '读模块 emit 的结果行（hooked / IN / OUT / OVR / ACT / ready）。优先读模块落盘的日志 <目标App>/files/dshxpandh-hook.log（最准，含 IN/OUT 参数），没有时退回 lspd 模块日志。',
     parameters: {
       type: 'object',
       properties: {
@@ -455,7 +455,11 @@ export function apply(ctx) {
       const n = Math.max(1, Math.min(200, Number(args && args.lines || 40)))
       const kw = String(args && args.grep || '').trim()
       // 关键词在 node 侧过滤：拼进 shell 会被空格/引号拆坏（原来用双引号包，含空格就失效）
-      const base = 'tail -n 4000 /data/adb/lspd/log/modules*.log 2>/dev/null'
+      // 模块把 emit 结果写进目标 App 自己的 files/dshxpandh-hook.log（/data/user/0 与 /data/data 各一份软链），
+// 那份最全（含 IN/OUT 的参数与返回值）；lspd 的 XposedBridge.log 只是兜底。
+const base = 'for f in /data/user/0/*/files/dshxpandh-hook.log /data/data/*/files/dshxpandh-hook.log; do ' +
+  '[ -f "$f" ] && tail -n 4000 "$f"; done 2>/dev/null; ' +
+  'tail -n 2000 /data/adb/lspd/log/modules*.log 2>/dev/null'
       const r = await sh('psh ' + JSON.stringify(base) + ' 2>&1', 30000)
       let rows = String(r.out || '').split(String.fromCharCode(10))
       if (kw) {
@@ -535,7 +539,7 @@ export function apply(ctx) {
         '改 DOM 与样式、去广告弹窗、拦 fetch/XHR、改接口返回、hook 页面函数、读 localStorage；',
         '覆盖标准 WebView / 腾讯 XWeb / Chromium。新功能不必等工具更新，把 .js 放脚本目录 3 秒内自动注入；',
         '只针对单个 App 或要传参，用 dshxpandh_inject（__MATCH__ / __VAL__ 占位）。',
-        '改 Java 方法（参数、返回值、静态方法、Cookie）要在模块 UI 配方页配 class + method + mode，不在这套工具里。',
+        '改 Java 方法（参数、返回值、静态方法、Cookie）：用 hookctl——模块 APK 内 assets/tools/hookctl.mjs，解压后 node 直接跑。带 --pkg 时写目标 App 私有的 #ext（优先级最高，不会被别的配置盖住），不带则写 /sdcard/DSHxpandh/config.json；两者都等价于在模块 UI 配方页填 class + method + mode。',
         '用户说「改某个 App 的页面 / 去广告 / 改样式 / 拦请求 / 抓接口」时：先 dshxpandh_status 查通道，再 dshxpandh_script。',
         '边界：模块须在 LSPosed 启用并勾选目标 App。',
       ].join(''),

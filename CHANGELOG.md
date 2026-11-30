@@ -1,5 +1,115 @@
 # 更新日志
 
+## v13.4.0 (249)（2026-12-01）
+
+### 修正（描述与实现不一致）
+
+- **dshxpandh_logs 之前读不到真正的 hook 输出**。模块把 emit 结果写进目标 App 自己的
+  files/dshxpandh-hook.log，而这个工具只读 /data/adb/lspd/log/modules*.log（XposedBridge 的输出），
+  两者的内容不是一回事。现在改为优先遍历各 App 的落盘日志，lspd 日志降为兜底。
+  实测能一次读回 chrome / heytap.browser / marvis 等多个进程的 IN/OUT 记录。
+- **系统提示词里的开发机路径已移除**：原来写 hookctl 在 /root/workspace/scripts/hookctl.mjs，
+  别人的手机上不存在。改为指向 APK 内的 assets/tools/hookctl.mjs。
+  同时把「写 config.json」改准为「带 --pkg 写目标 App 私有的 #ext，优先级最高」。
+
+
+## v13.4.0 (248)（2026-12-01）
+
+### 修正（分发包可用性）
+
+- **hookctl 里写死的开发机路径已移除**。原来 recipe <name> --pkg X 会去读
+  /root/workspace/xmod/assets/recipes/<name>.json —— 那是开发机路径，别人的手机上不存在，
+  于是会静默退化成只写配方名、不展开。
+  现在**根本不读配方正文**：只写配方名到 recipe 字段，
+  由模块启动时自己从 APK 的 assets/recipes/<name>.json 展开（日志会打 recipe <name> +N）。
+  工具因此不依赖任何本机路径，拷到哪台机器都能用。
+
+### 已验证（真机实测）
+
+- 写只有配方名的配置 → 重启 → 日志 recipe http-headers +2，两个 hook 正常挂上，ready v247 #ext hooks=2。
+- APK 内 assets/tools/hookctl.mjs 可解压后直接 node 运行，md5 与工程一致。
+- 签名 META-INF/K.RSA、LSPosed 三件套（java_init.list / module.prop / scope.list）齐全。
+
+
+## v13.4.0 (247)（2026-12-01）
+
+### 修正
+
+- **`hookctl` 带 `--pkg` 时直接写 `#ext`（最高优先级）**。此前一律写 `config.json`，
+  而那是第 4 优先级——目标 App 只要还有 `#ext` 或 `#usr`，命令返回成功却根本不生效，
+  日志里也没有任何提示。现在：
+  `hookctl recipe <name> --pkg <pkg>` / `hook --pkg` / `action --pkg` / `tune --pkg` 全部写 `#ext`，
+  并自动 `chown` 给目标 App 自己的 uid（属主是 root 时它读不到，会静默回落 default.json）。
+  不带 `--pkg` 仍写全局，但会列出哪些包会被更高优先级盖住并提示改法。
+- **`hookctl status --pkg` 显示五级生效链**：逐级标出 `#ext/#usr/#own/#glo/#def`，
+  箭头指出真正生效的那份，并打印 `#ext` 内容。
+- 新增 **`clear-ext <pkg>`**：删除 App 私有配置、回落到下一级。
+- 能力描述 `limits` 增加「配置优先级」一条，并把 `max_logs` 的默认值说准
+  （原文写死「默认 1000 条」，实际配方自定、代码兜底 2000）。
+
+
+## v13.4.0 (246)（2026-12-01）
+
+### 通用化
+
+- **移除两个 App 专属配方**：`抓 Marvis 请求头` / `替换 Marvis 票（csTicket）`。
+  模块是通用的，配方列表里挂着一个 App 的名字，别人会以为只能用于那个 App。
+  改为通用配方 **`抓 HTTP 请求头`**（`okhttp3.Request$Builder.header/addHeader`），
+  任何用 OkHttp 的 App 都适用。特定 App 的特殊 hook 用 `hookctl hook --class ... --method ...` 自己加。
+- 现在整套 assets 里没有任何具体 App 的名字。
+
+
+## v13.4.0 (245)（2026-12-01）
+
+### 修正
+
+- **配方页把「生效顺序」直接写在界面上**。此前只写「写入 /sdcard/DSHxpandh/<包名>.json」，
+  但那是第 2 优先级——App 私有目录的 `files/dshxpandh.json` 会盖住它。
+  实测踩过：文件明明在，日志 `ready` 却是 `#ext`，hook 一直不生效，界面上没有任何提示。
+  现在页面直接列出五级顺序，并说明怎么用 `ready` 行的来源标记自查。
+
+
+## v13.4.0 (244)（2026-12-01）
+
+### 新增
+
+- **`assets/tools/hookctl.mjs` 随包分发**：装机后直接从 APK 里取出即可用，
+  不必再单独拷工具。新增 `ext` 子命令——把配置写进目标 App 私有目录的
+  `dshxpandh.json`，那是优先级最高的来源（`#ext`），能盖过
+  `/sdcard/DSHxpandh/<包名>.json`、`assets/profiles/`、`config.json`、`default.json`。
+  写之前会自动读出目标目录的 uid:gid 并 `chown` 过去——**留成 root:root 的话 App 读不到，
+  会静默回落到 default.json**（本轮实测踩到过）。
+
+### 说明
+
+- 配置优先级（`HookEntry`）：
+  `#ext` App 私有 `files/dshxpandh.json` → `#usr` `/sdcard/DSHxpandh/<包名>.json`
+  → `#own` `assets/profiles/<包名>.json` → `#glo` `config.json` → `#def` `default.json`。
+  `ready` 行会打印实际来源标记，排查「改了没生效」先看这一行。
+
+
+## v13.4.0 (243)（2026-12-01）
+
+### 新增
+
+- **`tools/hookctl.mjs` —— 命令行配置工具，等价于配方页**。
+  模块的 hook 配置一直只能进 App 点配方页，脚本和批量场景没法用。
+  这个工具直接写 `/sdcard/DSHxpandh/config.json`（`HookEntry` 的第二优先级来源），
+  把它变成可编程的：
+  `status` / `recipes` / `recipe <name>` / `on|off <pkg>` / `hook --class --method [--mode]` /
+  `action call|cookie` / `tune` / `log <pkg> --grep` / `clear` / `restart` / `restore` / `off-all`。
+- 支持 v242 的全部配置字段：`recipe`、`hooks`（mode: log/args/return/js）、
+  `actions`（`call` 调静态无参方法并打印返回值、`cookie` 读 CookieManager）、
+  `enable_for`、`process`、`sample` / `window_ms` / `head` / `tail` / `max_logs`。
+- 写配置前自动备份到 `config.json.bak`，`hookctl restore` 可回滚。
+
+### 修正
+
+- **文档与能力描述对齐现状**：此前 `dsh-plugin/lib/index.js` 的系统提示写「改 Java 方法要在模块 UI 配方页，
+  不在这套工具里」，`capabilities.json` 的 `action` 还写着错的路径 `/sdcard/DSHxpandh/recipes/`。
+  现在改成两种等价写法（配方页 / hookctl + `config.json`），并修正路径。
+
+
 ## v13.4.0 (242)（2026-12-01）
 
 ### 改动

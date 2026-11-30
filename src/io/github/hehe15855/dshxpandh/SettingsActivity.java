@@ -1555,7 +1555,16 @@ public class SettingsActivity extends Activity {
                   + "\n这一页不需要 Root 权限。");
         LinearLayout c3 = card(pr[1], "配方", "一键套用到目标 App");
         TextView hint3 = new TextView(this);
-        hint3.setText("写入 " + CTRL + "/<包名>.json，重启目标 App 生效");
+                hint3.setText("写入 " + CTRL + "/<包名>.json，重启目标 App 生效"
+                + "\n\n【生效顺序】前面盖住后面："
+                + "\n1. App 私有 files/dshxpandh.json（最高；里的旧文件会一直压着这一页）"
+                + "\n2. " + CTRL + "/<包名>.json　← 这一页写的就是它"
+                + "\n3. APK 内置 assets/profiles/<包名>.json"
+                + "\n4. " + CTRL + "/config.json"
+                + "\n5. APK 内置 default.json（兜底）"
+                + "\n\n【怎么确认】看 hook 日志的 ready 行："
+                + "\n#usr 这页生效 / #ext 被私有目录盖住 / #own 内置 / #glo 全局 / #def 兜底"
+                + "\n\n【命令行等价】APK 内 assets/tools/hookctl.mjs：recipe / hook / action / ext / log / restart");
         hint3.setTextSize(11);
         hint3.setTextColor(SUB);
         hint3.setPadding(0, 0, 0, dp(8));

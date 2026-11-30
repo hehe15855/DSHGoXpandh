@@ -103,22 +103,12 @@
   ],
   "recipes": [
     {
-      "id": "marvis-log",
-      "name": "抓 Marvis 请求头",
-      "when": "Marvis 报 503 / 风控拦截，要对照官方客户端真正发了哪些头",
-      "asset": "recipes/marvis-log.json",
+      "id": "http-headers",
+      "name": "抓 HTTP 请求头",
+      "when": "要看 App 实际发出去的请求头：签名、UA、Cookie、设备标识",
+      "asset": "recipes/http-headers.json",
       "covers": [
-        "okhttp3.Request$Builder.header/addHeader",
-        "com.tencent.assistant.beacon.xb.getUsKey"
-      ]
-    },
-    {
-      "id": "marvis-ticket",
-      "name": "替换 Marvis 票（csTicket）",
-      "when": "要验证票在服务端是否被接受，或替换 type=5 票做实验；hex 值要自己填",
-      "asset": "recipes/marvis-ticket.json",
-      "covers": [
-        "com.tencent.assistant.protocol.jce.Ticket.<init>"
+        "okhttp3.Request$Builder.header/addHeader"
       ]
     },
     {
@@ -303,10 +293,11 @@
     "不是 WebView 渲染的页面（原生界面、Flutter、Canvas 游戏）改不了；三种 WebView 内核都支持。",
     "只对 LSPosed 勾选过的 App 生效，没勾的进程完全不动。",
     "改值只影响方法调用，已经编译进底层代码的逻辑改不了。",
-    "日志有上限：速度由每个配方的 sample/window_ms 决定（各配方不同，如 cipher-log 每秒 3 次），总量由 max_logs 决定（默认 1000 条）—— 两者都能在配方 json 里改。",
+    "日志有上限：速度由 sample/window_ms 决定（各配方不同），总量由 max_logs 决定（配方里写明的为准，没写时代码兜底 2000 条）—— 两者都能在配方 json 里改。",
     "关掉通道只停止下发；已经挂上的要重启目标 App 才清得掉。",
     "隐身在 Java 层挡住 22 类探测（类名/属性/路径/包列表/进程/堆栈/注解/exec/文件读取/调试器/安装来源等），但 native 直接读 /proc/self/maps、内核级检测仍能看到痕迹。",
-    "不提权、不改系统设置，只做进程内的运行时替换。"
+    "不提权、不改系统设置，只做进程内的运行时替换。",
+    "同一个 App 可能同时存在好几份配置，只有优先级最高的那份生效：App 私有 files/dshxpandh.json（#ext）> /sdcard/DSHxpandh/<包名>.json（#usr）> APK 内置 assets/profiles/<包名>.json（#own）> /sdcard/DSHxpandh/config.json（#glo）> 内置 default.json（#def）。写了没反应，先看 hook 日志的 ready 行确认实际用的是哪一份；用 psh 写私有目录时必须 chown 回 App 的 uid，否则它以 root 属主读不到，会静默回落到 default.json。"
   ],
   "ui": {
     "channelTitle": "注入通道",
@@ -381,10 +372,10 @@
           "异常堆栈里出现 com.xxx.Yyy.method( 这种格式",
           "用 Xposed 的 findAndHookMethod 能按名字找到"
         ],
-        "moduleDoes": "配方 JSON 里写 class + method + mode（log/args/return/…），App 启动即生效。改参数、改返回值、记明文都能做。",
+        "moduleDoes": "写 class + method + mode（log/args/return/…），App 启动即生效。两种写法等价：①模块 UI 配方页；②hookctl 改 /sdcard/DSHxpandh/config.json（scripts/hookctl.mjs，支持 recipe/on/off/custom/log）。",
         "shellWouldNeed": "不需要。shell 要改文件、重签名、重启 App，同样的效果绕远路。",
         "example": "想让它固定认为「已登录」：hook 掉 isLogin() 让它 return true。",
-        "action": "在 /sdcard/DSHxpandh/recipes/ 建 JSON，字段见 modes"
+        "action": "hookctl recipe <name>，或 hookctl custom --class C --method M；等价于配方页填写"
       },
       {
         "id": "native-patch",
