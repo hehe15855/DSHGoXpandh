@@ -5,20 +5,21 @@
 set -e
 REPO=hehe15855/DSHGoXpandh
 
-DESC="Runtime Java-layer access to any app: hook, read, rewrite. LSPosed module."
-TOPICS="xposed xposed-module lsposed android reverse-engineering webview hook cookie-stealer-free"
+DESC="在别的 App 运行时改 Java 方法、抓加解密明文、注入网页 JS、解浏览器 Cookie。root（LSPosed）与免 root（NPatch / LSPatch + Shizuku）都能跑，不碰 native 的 .so。native 层交给 frida。"
+TOPICS="android frida hook kernelsu lsposed magisk reverse-engineering webview xposed lspatch shizuku"
 
 command -v gh >/dev/null || { echo "需要 gh CLI"; exit 1; }
 gh auth status >/dev/null 2>&1 || { echo "先跑 gh auth login"; exit 1; }
 
-echo "[1/3] 设置仓库描述与 topics"
-# gh 没有直接改 topics 的命令，用 API
-gh api -X PATCH "repos/$REPO" \
-  -f description="$DESC" \
-  -f "topics[]=xposed" -f "topics[]=xposed-module" -f "topics[]=lsposed" \
-  -f "topics[]=android" -f "topics[]=reverse-engineering" -f "topics[]=webview" \
-  -f "topics[]=hook" -f "topics[]=cookie" \
-  --jq '.description, .topics'
+echo "[1/3] 设置仓库描述"
+gh api -X PATCH "repos/$REPO" -f description="$DESC" --jq '.description'
+
+echo "[1.5/3] 设置 topics"
+# topics 不能走仓库 PATCH：那个接口没有 topics 字段，写了不报错、但静默不生效
+#（2026-12-02 实测：PATCH 之后 topics 原样不动）。正确端点是 PUT /repos/{owner}/{repo}/topics。
+TA=()
+for t in $TOPICS; do TA+=(-f "names[]=$t"); done
+gh api -X PUT "repos/$REPO/topics" "${TA[@]}" --jq '.names'
 
 [ "$1" = "--desc-only" ] && { echo "仅更新描述，结束"; exit 0; }
 
