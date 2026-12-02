@@ -38,7 +38,6 @@ say '===== 4. 版本号四处一致 ====='
 V1=$(grep -o 'versionCode="[0-9]*"' "$X/AndroidManifest.xml" | grep -o '[0-9]*')
 V2=$(grep -o 'versionCode=[0-9]*' "$X/module.prop" | grep -o '[0-9]*')
 V3=$(grep -o 'VER = "v[0-9]*"' "$X/src/io/github/hehe15855/dshxpandh/HookEntry.java" | grep -o '[0-9]*')
-V4=$(grep -m1 -o '([0-9]*)\(2026' "$X/CHANGELOG.md" | grep -o '[0-9]*' | head -1)
 if [ "$V1" = "$V2" ] && [ "$V2" = "$V3" ]; then
   ok "Manifest=$V1 module.prop=$V2 VER=$V3"
 else

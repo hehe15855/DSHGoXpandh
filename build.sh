@@ -82,8 +82,9 @@ cp $D/base.apk $D/mod.apk
 if [ -d "$D/meta-xposed" ]; then
   mkdir -p "$D/metapack/META-INF/xposed"
   cp "$D/meta-xposed"/* "$D/metapack/META-INF/xposed/" 2>/dev/null || true
-  # 有新 API 元数据时不再写老式 assets/xposed_init：两个入口同时存在会让 HookEntry 被调两次。
-  # 参照原版 v203：它只有 META-INF/xposed/java_init.list，没有 assets/xposed_init。
+  # 2026-12-02 实测：NPatch v1.1.0 认 java_init.list（模块列表里标 Modern / API 102），
+  # 所以老入口不需要了。反过来留着有风险：两个入口同时存在时，框架可能各跑一遍，
+  # hook 会注册两次。保持单入口：只有 META-INF/xposed/java_init.list 一个。
   rm -f $D/assets/xposed_init
 else
   printf '%s\n' "$PKG.HookEntry" > $D/assets/xposed_init

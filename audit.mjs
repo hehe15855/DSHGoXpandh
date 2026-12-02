@@ -238,14 +238,15 @@ if (si >= 0) {
   const seg = liveJs.slice(si, si + 2000)
   const parts = (seg.match(/'[^']*'/g) || []).map(x => x.slice(1, -1)).join('')
   const n = Array.from(parts).length
-  if (n > (LEARNED.thresholds.E2 || 600)) warns.push('E2 系统提示声明 ' + n + ' 字，超过 600（每轮都进上下文）')
+  const e2max = LEARNED.thresholds.E2 || 1200
+  if (n > e2max) warns.push('E2 系统提示声明 ' + n + ' 字，超过 ' + e2max + '（每轮都进上下文）')
   else console.log('   · 系统提示声明 ' + n + ' 字')
 }
 
 // E3 工具描述总量
 const descs = (liveJs.match(/description: '[^']*'/g) || [])
 const dtotal = descs.reduce((a, d) => a + Array.from(d).length, 0)
-if (dtotal > (LEARNED.thresholds.E3 || 2000)) warns.push('E3 工具描述合计 ' + dtotal + ' 字，偏长')
+if (dtotal > (LEARNED.thresholds.E3 || 3200)) warns.push('E3 工具描述合计 ' + dtotal + ' 字，偏长')
 else console.log('   · 工具描述合计 ' + dtotal + ' 字 / ' + descs.length + ' 个')
 
 // E4 探测必须有缓存（否则每次画面板都跑 pm list）

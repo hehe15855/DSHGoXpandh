@@ -117,11 +117,15 @@ grep local-dshxpandh ~/.dsh/profiles/web/package.json
 
 免 root 的唯一形态是 **LSPatch / ShizuPosed** 这类「把模块 patch 进目标 App」的框架。
 
-**本模块已经适配**：
+**本模块已经适配**（263 起）：
 
-- 命令走「共享文件 + ContentProvider」，**不需要 root**
+- 控制目录落到目标 App 自己的 `/sdcard/Android/data/<包>/files/dshxpandh` —— 这个目录对 App 免权限，只申请 INTERNET 也写得进
+- 配置、脚本、日志、心跳都从这里走；root 那套 `/sdcard/DSHxpandh` 一个字节没动
+- `dshxpandh_seed` 把配置与脚本写过去，`dshxpandh_logs` 两处一起读
+- 目录必须由目标 App 自己建（它启动时建）：用 shell 建出来的目录属主是 shell，App 反而进不去
 - 但模块 UI 可能不常驻（patch 模式没有独立 App）
 - root 相关功能不可用：读 `/data/adb`、写别的 App 私有目录、`pm install`
+- Shizuku 只给 shell 权限：能装包、能调 provider、能读写 `/sdcard`，进不了别人私有目录
 
 ---
 

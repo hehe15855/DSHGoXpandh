@@ -1,0 +1,12 @@
+{
+  "process": "main",
+  "sample": 100,
+  "window_ms": 8000,
+  "head": 500,
+  "tail": 200,
+  "max_logs": 500,
+  "hooks": [
+    {"classes": ["com.tencent.qimei.uin.U"], "method": "d", "mode": "clip"},
+    {"classes": ["com.tencent.qimei.sdk.QimeiSDK", "com.tencent.qimei.sdk.IQimeiSDK"], "method": "getQimei36", "mode": "clip"}
+  ]
+}

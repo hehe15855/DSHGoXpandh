@@ -1,5 +1,161 @@
 # 更新日志
 
+## v13.4.0 (264)（2026-12-02）
+
+### 263 漏接的地方：免 root 下隐身与 off 开关读不到 settings.json
+
+263 给 `prefsStr()` 加了 `settings.json` 兜底，但真正决定「要不要隐身」「注入总开关关没关」的
+`stealthOn()` 与 `switchOn()` 走的是另一条链（xsp → provider → 文件），一个都没用上它。
+
+263 装好后 heytap 浏览器注入的实测日志：
+
+    probe-ch[late] provider=FAIL IllegalArgumentException:Unknown authority
+    probe-ch[late] xsp=null
+    stealthOn=true        ← 这台是 root，靠 /sdcard/DSHxpandh/stealth 文件返回的
+
+root 下文件那层先命中，所以看不出问题；免 root 下那个文件不存在，直接落到默认值 ——
+隐身会恒为「开」、注入总开关永远关不掉。
+
+264 把 settings.json 接进两条链：
+
+- `switchOn`：放在 LAST_KNOWN 缓存**之前**（缓存是上一个状态，配置改了要用新的）
+- `stealthOn`：放在文件那层**之后**（root 下文件优先的关系不变）
+
+## v13.4.0 (263)（2026-12-02）
+
+### 免 root：把配置、脚本、日志落到目标 App 自己的 external files
+
+262 只补了「心跳」和「日志转发」，配置面在免 root 下仍然是断的。v259 在 NPatch 里的实测日志写着：
+
+    probe-ch[late] provider=FAIL Unknown authority io.github.…dshxpandh.cfg
+    probe-ch[late] xsp=null
+    probe-ch[late] scriptIndex=null
+    probe-ch[late] inj_com.ghostlock.app=null
+    apk-fallback null        （每 2.5 秒一行，把日志刷满）
+
+三条老通道（provider / 远程 prefs / /sdcard）在免 root 下全不通，只剩一条没人用的：
+**目标 App 自己的 external files**。
+
+- 它对 App 免权限（getExternalFilesDir 从 API 19 起就不需要任何声明），App 只申请了 INTERNET 也写得了；
+- 它对 Shizuku 也通：`/sdcard/Android/data/<包>/files` 的属组是 ext_data_rw，shell 就在这个组里，读得到也写得进。
+
+所以控制目录按可用性依次回落：`/sdcard/DSHxpandh` → `<external files>/dshxpandh` → 私有 `files/dshxpandh`。
+root 环境第一档就命中，行为与 262 完全一致，一个字都不改。
+
+配套四处：
+
+1. `settings.json`：配置的最后一条活路。xsp / provider / xml 全读不到时，从控制目录的 json 里取键（`1`/`0` 字符串，和 prefs 同一套约定）。
+2. 脚本来源多两处：控制目录的 `scripts/`（Shizuku 被放进去的），以及宿主 APK 里 `assets/lspatch/modules/*.apk` 的内嵌模块 APK（LSPatch embed 模式）。
+3. 日志：免 root 时写 `<external files>/dshxpandh/logs/<包>.log`，Shizuku 读得到；root 时仍写目标 App 私有目录，psh 读得到。
+4. `apk-fallback` 只在第一次打印 —— 它原来在网页 hook 里每 2.5 秒打一行，免 root 排查时把有用的行全冲掉了。
+
+插件侧跟着改：新增提权通道探测（`psh` → `rish` → `/data/local/tmp/rish`），
+`dshxpandh_status` 多一行「通道」，`dshxpandh_logs` 同时扫 external files，
+新增 `dshxpandh_seed` 把配置与脚本写到目标 App 的 external files（写完 chmod 0644，靠 ext_data_rw 组让两边都读得到）。
+
+边界：目录必须由目标 App 自己建。用 root/su 建的目录属主是 root，目标 App 反而进不去 —— 所以代码里是 App 启动时 mkdirs，seed 只写文件不建根目录。
+
+## v13.4.0 (262)（2026-12-02）
+
+### 修正：qimei 配方的 hook 目标
+
+261 里把目标挂成 `QimeiSDK.getQimei36`（腾讯官方 SDK 的 Java 出口），实测没被调用到。
+从 `/data/user/0/com.tencent.android.marvis/files/dshxpandh-hook.log` 翻到真正生效的那条：
+
+    IN  com.tencent.qimei.uin.U.d(0AND06Y3ZQ1G2QP2)
+    CLIP ok b[88] d{"1":"501ea0792a79863acd95fdee10001621a…
+
+改为 hook `com.tencent.qimei.uin.U.d`，QimeiSDK 那条作备选保留（类/方法不存在时 hookOne 自动跳过）。
+
+顺带确认解析器两种写法都认：`classes` 数组优先，没有时回落 `class` 单数。
+
+## v13.4.0 (261)（2026-12-02）
+
+### 内置 marvis 的 qimei 取值配方（返回值直接进剪贴板）
+
+marvis 里自带腾讯官方 SDK：`com.tencent.qimei.sdk.QimeiSDK`，取值方法
+`getQimei36` / `getQimei` / `getQimei16`（dex 字符串表实测）。
+
+新增 `assets/profiles/com.tencent.android.marvis.json`，把这三个方法挂上 `mode: clip` ——
+模块的 clip 动作本来就会把捕获到的返回值写进剪贴板（HookEntry 里那段已实现），
+所以这里只是把目标指对，不需要任何新代码。
+
+意义在免 root：`assets/profiles/` 是随 APK 打包的内置配置，模块启动时直接读 assets，
+不碰 /sdcard、不碰 provider、也不需要 root。逆向包里写的「真机没有免 root 的路」
+针对的是从**外部**取（读 MMKV、外部 app_process）；模块跑在 marvis 自己的进程里，
+前提已经不同。
+
+## v13.4.0 (260)（2026-12-02）
+
+### dshxpandh_status 增加「模块可调」探测
+
+免 root 下配置全靠 provider，而 provider 会随模块进程状态变化。实测清楚了两件事：
+
+- 进程被系统回收**不影响**：ContentProvider 会冷启动把模块拉回来（kill -9 后调 getStr，照样回 v=1，进程随即被拉起）。
+- 只有 force-stop 状态才会 Unknown authority —— 刚装完新版正好会触发（PM 替换 APK 时停掉旧进程）。
+
+所以不加常驻保活，改成让 status 如实报一句「模块可调: 是 / 否 —— 打开一次模块 App 就恢复」，
+省得人对着一个空值猜。
+
+## v13.4.0 (259)（2026-12-02）
+
+### 修正两个真 bug
+
+**① cfg 类日志全部丢失。** 调用方一直拿 "cfg" 当包名传（本意是「配置类日志」），
+hookFile 于是去写 /data/user/0/cfg/files/dshxpandh-hook.log —— 那个目录不存在，静默失败；
+XposedBridge 那一路又被隐身静默吞掉。合起来就是「兜底到底有没有触发」这类最关键的诊断
+从来没有落过盘。现在 emit 里把 "cfg" 统一改写成当前进程的真实包名，老调用点不用动。
+
+**② setStr 按第一个冒号切 key/value。** "scriptOff:某脚本" 会被切成 key="scriptOff"，
+真正的键永远写不进去 —— dshxpandh_script 的 off/on 一直是「提示成功、实际没生效」。
+provider 加 setKV / setScript（base64，键值里允许冒号），插件侧改走这两条。
+实测：写 scriptOff:probe.js=1 读回 v=1，清理后 prefs 无残留。
+
+**③ 顺手补上 script add 的断点。** 模块读的是 prefs 的 script:<名字>，不扫 scripts/ 目录；
+以前 add 只写文件，所以「add 成功、页面毫无反应」。现在写文件的同时调 setScript，
+remove 也一并从模块移除。
+
+## v13.4.0 (258)（2026-12-02）
+
+### 新增：ctx 就绪后的配置对账（lateSync）
+
+启动那一刻 currentApplication() 还是 null（实测 early ctx=false，3 秒后才 true），
+所以隐身开关、这个 App 的注入开关在启动期只能落到默认值，已经装上的 hook 也撤不回来。
+能做的是把不一致挑明，别再让「界面显示关、实际在隐」无声发生：
+
+- steady 3 秒后回读 stealth / scriptIndex / inj_<包名>，与启动时的判断逐条对账；
+- 不一致时打 `probe-ch[late] MISMATCH`，并写明「重启这个 App 才生效」；
+- 脚本与命令这些运行期还会重读的通道，交给它们自己自愈。
+
+## v13.4.0 (257)（2026-12-02）
+
+### 修正：probe-ch 探针本身的两处假阴性
+
+- **provider 在 ctx=null 时被报成 false**，其实是「没试」。模块入口常早于 Application attach，
+  那一刻 currentApplication() 还是 null。现在单独记 SKIP(no ctx)。
+- **xsp 原先拿 scriptIndex 当探针**，而没装脚本时那个键根本不存在，于是「远程 prefs 不通」是假的。
+  改用一定存在的 stealth 键。
+- **改为探两轮**：启动即探一次（early），3 秒后再探一次（late），把「还没准备好」和「真的不通」分开。
+
+## v13.4.0 (256)（2026-12-02）
+
+### 免 root（NPatch / LSPatch）走通第一步
+
+- **控制目录会回落**：/sdcard/DSHxpandh 写不进去时（目标 App 没有存储权限，实测
+  com.ghostlock.app 只申请了 INTERNET，run-as 读它是 Permission denied），改用目标 App 自己的
+  files/dshxpandh。root 环境下行为不变。
+- **心跳多了一条通道**：文件写不出去就经 provider 报给模块（beat|<包名>），模块界面把
+  alive-* 与 prefs 里的心跳合起来看 —— 否则那个 App 永远显示「没连上」。
+- **新增启动探测 probe-ch**：分别报 provider / xsp（远程 prefs）/ 自身控制目录三条通道的可用性。
+  以前只看到 stealthOn=true，分不清是真读到还是内部兜底，改代码只能靠猜。
+
+### 修正
+
+- **provider 的 setStr 按第一个冒号切 key/value**，于是 scriptOff:某脚本、script:某脚本
+  这类带冒号的键永远写不进去 —— dshxpandh_script 的 off/on 一直是「提示成功、实际没生效」。
+  另加 base64 版本的 setKV 与 setScript（写完自动重建 scriptIndex）。
+
+
 ## v13.4.0 (249)（2026-12-01）
 
 ### 修正（描述与实现不一致）

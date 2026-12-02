@@ -1,1 +1,1 @@
-别的 App 在跑的时候，从 Java 层动手：抓加解密明文、改方法参数与返回值、往网页注入 JS、读浏览器 Cookie、调内部方法。标准 WebView / 腾讯 XWeb / Chromium 三种内核都支持，配方和脚本随包附带，开箱可用。不碰 native 的 .so，不需要 root，只对 LSPosed 里勾选过的 App 生效。可接 DSH 把手工配置变成对话，不接也能手写配置照常用。
+别的 App 在跑的时候，从 Java 层动手：抓加解密明文、改方法参数与返回值、往网页注入 JS、读浏览器 Cookie、调内部方法。标准 WebView / 腾讯 XWeb / Chromium 三种内核都支持，配方和脚本随包附带，开箱可用。不碰 native 的 .so；root（LSPosed）和免 root（NPatch / LSPatch + Shizuku）都能跑，只对勾选或打过补丁的 App 生效。可接 DSH 把手工配置变成对话，不接也能手写配置照常用。

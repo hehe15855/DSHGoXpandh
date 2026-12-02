@@ -155,8 +155,8 @@ public class SettingsActivity extends Activity {
         root.addView(sub);
 
         LinearLayout card1 = card(root, "存储权限", "MANAGE_EXTERNAL_STORAGE");
-        card1.addView(body("用于：读写控制目录（/sdcard/DSHxpandh/），脚本、配方、能力清单都在那儿。"));
-        card1.addView(body("不给会怎样：脚本读不到，配方存不了，只能看看界面。"));
+        card1.addView(body("用于：读写控制目录（/sdcard/DSHxpandh/），脚本、配方、能力清单都在那儿。免 root 时目标 App 的控制目录在它自己的 /sdcard/Android/data/<包>/files/dshxpandh。"));
+        card1.addView(body("不给会怎样：脚本读不到，配方存不了，只能看看界面。（免 root 的 App 用不到这一项：它走自己的 external files）"));
 
         LinearLayout card2 = card(root, "应用列表", "安装即授予，不用手动开");
         card2.addView(body("用于：配方页「从已安装应用里选」——不用手打包名。"));
@@ -260,13 +260,12 @@ public class SettingsActivity extends Activity {
      * 以前只看文件名，所以模块关掉、进程被杀之后，旧文件还让人以为「已连接」。
      */
     String aliveList() {
-        StringBuilder sb = new StringBuilder();
+        java.util.List<String> out = new java.util.ArrayList<String>();
+        long now = System.currentTimeMillis();
         try {
             File d = new File(CTRL);
             File[] fs = d.listFiles();
-            if (fs == null) return "";
-            long now = System.currentTimeMillis();
-            for (File f : fs) {
+            if (fs != null) for (File f : fs) {
                 String n = f.getName();
                 if (!n.startsWith("alive-")) continue;
                 String p = n.substring(6);
@@ -279,11 +278,35 @@ public class SettingsActivity extends Activity {
                     if (ln != null) ts = Long.parseLong(ln.trim());
                 } catch (Throwable t2) {}
                 if (ts <= 0 || now - ts > ALIVE_FRESH_MS) continue;  // 陈旧标记不算
-                if (sb.length() > 0) sb.append("、");
-                sb.append(p);
+                if (!out.contains(p)) out.add(p);
             }
         } catch (Throwable t) {}
+        // 免 root（NPatch / LSPatch）的目标进程写不了 /sdcard，心跳只能从 provider 报上来。
+        // 两份合着看，否则那些 App 永远显示「没连上」，而实际上 hook 跑得好好的。
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences(DshxpandhProvider.PREFS, 0);
+            for (java.util.Map.Entry<String, ?> e : sp.getAll().entrySet()) {
+                String k = e.getKey();
+                if (k == null || !k.startsWith("beat|")) continue;
+                String p = k.substring(5);
+                if (p.length() == 0 || p.equals(getPackageName())) continue;
+                long ts = beatTs(e.getValue());
+                if (ts <= 0 || now - ts > ALIVE_FRESH_MS) continue;
+                if (!out.contains(p)) out.add(p);
+            }
+        } catch (Throwable t) {}
+        StringBuilder sb = new StringBuilder();
+        for (String p : out) { if (sb.length() > 0) sb.append("、"); sb.append(p); }
         return sb.toString();
+    }
+
+    /** prefs 里 beat|包名 的值是「时间戳|进程名|pid」，取时间戳；解不出返回 0。 */
+    static long beatTs(Object v) {
+        try {
+            String s = String.valueOf(v);
+            int c = s.indexOf('|');
+            return Long.parseLong(c > 0 ? s.substring(0, c) : s);
+        } catch (Throwable t) { return 0; }
     }
 
     /** 包名换成给人看的应用名；没装就直说，别让人对着一串英文猜 */
@@ -435,8 +458,7 @@ public class SettingsActivity extends Activity {
         long newest = -1;
         try {
             File[] fs = new File(CTRL).listFiles();
-            if (fs == null) return -1;
-            for (File f : fs) {
+            if (fs != null) for (File f : fs) {
                 String n = f.getName();
                 if (!n.startsWith("alive-")) continue;
                 if (n.substring(6).equals(getPackageName())) continue;
@@ -447,6 +469,17 @@ public class SettingsActivity extends Activity {
                     r.close();
                     if (ln != null) ts = Long.parseLong(ln.trim());
                 } catch (Throwable t2) {}
+                if (ts > newest) newest = ts;
+            }
+        } catch (Throwable t) {}
+        // 同上：免 root 那条只能靠 provider 报上来的心跳
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences(DshxpandhProvider.PREFS, 0);
+            for (java.util.Map.Entry<String, ?> e : sp.getAll().entrySet()) {
+                String k = e.getKey();
+                if (k == null || !k.startsWith("beat|")) continue;
+                if (k.substring(5).equals(getPackageName())) continue;
+                long ts = beatTs(e.getValue());
                 if (ts > newest) newest = ts;
             }
         } catch (Throwable t) {}
@@ -1627,8 +1660,8 @@ public class SettingsActivity extends Activity {
         cHelp.addView(body("· 显示未连接 → 心跳只在 DSH 引擎运行时写；点「重新检测」，或打开 DSH 等一分钟"));
         cHelp.addView(body("· 注入没生效 → 确认目标 App 在 LSPosed 里被勾选、勾选后重启过它、且调试日志里有 script-inject"));
         cHelp.addView(body("· 隐身开着下发不了 → 无 root 时的设计取舍，不是故障"));
-        cHelp.addView(body("· 免 root 环境 → Shizuku 本身跑不了 Xposed，要用 LSPatch / ShizuPosed 这类 patch 框架"));
-        cHelp.addView(body("· 脚本没生效 → 只能从「自定义 → 加入脚本」导入；往 " + CTRL + "/scripts/ 丢 .js 不会生效"));
+        cHelp.addView(body("· 免 root 环境 → Shizuku 本身跑不了 Xposed，要用 NPatch（含 Shizuku 版）/ LSPatch 这类 patch 框架；补丁后的 App 把控制目录放在自己的 external files 里"));
+        cHelp.addView(body("· 脚本没生效 → 只能从「自定义 → 加入脚本」导入；往 " + CTRL + "/scripts/ 丢 .js 不会生效（免 root 例外：目标 App external files 里那份 scripts/ 会生效）"));
         Button bHelp = ghost(cHelp, "看完整帮助");
         bHelp.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { openHelp(); }
@@ -1666,7 +1699,7 @@ public class SettingsActivity extends Activity {
         stX.setTextSize(15);
         dshStateView = stX;
         cX.addView(stX);
-        cX.addView(body("心跳由 DSH 里的对接插件每分钟写一次，超过 5 分钟没写就算断开。"
+        cX.addView(body("心跳由 DSH 里的对接插件每分钟写一次，超过 15 分钟没写就算断开。"
                 + "它只在 DSH 引擎运行时才写：DSH 被系统冻结、或在后台被清掉时，这里会显示未连接，"
                 + "那说明 DSH 没在跑，不是插件坏了。想确认就点下面「重新检测」或「打开 DSH」。"));
         cX.addView(body("DSH 只是多一个控制端：用对话下指令、让 AI 自己读结果。"
@@ -1876,7 +1909,7 @@ public class SettingsActivity extends Activity {
         scriptBox = new LinearLayout(this);
         scriptBox.setOrientation(LinearLayout.VERTICAL);
         cSc.addView(scriptBox);
-        cSc.addView(body("脚本只能从这里「加入脚本」导入。往 " + CTRL + "/scripts/ 丢 .js 不会出现在这里，也不会注入。"));
+        cSc.addView(body("脚本只能从这里「加入脚本」导入。往 " + CTRL + "/scripts/ 丢 .js 不会出现在这里，也不会注入。（免 root 例外：目标 App 的 external files 里那份 scripts/ 会生效，Shizuku 只能写那里）"));
 
         LinearLayout cS = card(pr[4], "隐身", "反 Java 层探测");
         LinearLayout rS = row(cS);

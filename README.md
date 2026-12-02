@@ -327,6 +327,41 @@ dsh plugin --profile web add /sdcard/DSHxpandh/dsh-plugin
 
 装完重启一次引擎。不装插件也能用，只是要手动改文件。
 
+## 免 root（Shizuku + NPatch / LSPatch）
+
+没有 root 也能用：用 Shizuku（或无线调试授权）给目标 App 打补丁，模块跑在目标进程里。
+
+**前提**：目标 App 被 NPatch（含 Shizuku 版）/ LSPatch 打过补丁并重新装回；手机上有 Shizuku 或无线调试。
+模块 App 装不装都行 —— 免 root 下它只是「配置中心」，不是必须。
+
+**能用的**：Java 层 hook、参数与返回值改写、网页注入、Cookie 读取、内部方法调用。
+
+**要换地方的**：目标 App 没有存储权限，进不了 `/sdcard/DSHxpandh`。它自己的
+`/sdcard/Android/data/<包>/files` 反而是免权限的（`getExternalFilesDir` 不需要任何声明），
+而 Shizuku 的 shell 属 `ext_data_rw` 组，也读得到 —— 所以控制目录整体落到那里。
+
+| 项 | root 下 | 免 root 下 |
+|---|---|---|
+| 控制目录 | `/sdcard/DSHxpandh` | `/sdcard/Android/data/<目标包>/files/dshxpandh` |
+| 配置 | 模块 prefs（provider / 远程 prefs） | 控制目录的 `settings.json` |
+| 脚本 | 模块 prefs + APK assets | 控制目录的 `scripts/` + assets + 宿主内嵌模块 APK |
+| 日志 | 目标 App 私有 `files/` | 控制目录的 `logs/<包>.log` |
+| 心跳 | `/sdcard` 的 `alive-<包>` | 控制目录的 `alive-<包>`（再走 provider 兜底） |
+
+**四步配好**：
+
+1. 先启动一次目标 App（它会在自己的 files 下建好 `dshxpandh/`，属主必须是它），再跑 `dshxpandh_seed pkg=<目标包名>` 把隐身、开关、脚本写进去。
+2. 重启目标 App。
+3. `dshxpandh_status` 看「通道」那行：Shizuku / 无线调试 就是通了；「无」说明 rish 不在 PATH。
+4. `dshxpandh_logs` 读日志 —— 免 root 那份就在 external files 里。
+
+**两个边界**：
+
+- 目录必须由目标 App 自己建。root 建的目录属主是 root，App 反而进不去，所以是 App 启动时自己 mkdirs。
+- 免 root 读不了别的 App 的私有目录 —— 这是 shell 与 root 的差别，不是模块的限制。
+
+**Shizuku 命令在哪**：DSH 侧按 `psh` → `rish` → `/data/local/tmp/rish` 自动探测，也可用 `DSHXPANDH_SH` 显式指定。
+
 ## 兼容性
 
 | 项 | 要求 |
@@ -334,6 +369,7 @@ dsh plugin --profile web add /sdcard/DSHxpandh/dsh-plugin
 | Android | 8.0（API 24）～ 16（API 36）；APK 声明 `minSdk 24` / `targetSdk 36` |
 | LSPosed | 现代 API 93+；经典版 1.9.x 与 Zygisk 版 2.x 都支持 |
 | Root | KernelSU / Magisk / APatch —— LSPosed 本身就要 root |
+| 免 root | NPatch（含 Shizuku 版）/ LSPatch 打补丁 + Shizuku 或无线调试；模块 App 可不装 |
 | 存储权限 | 「所有文件访问」（写控制目录）；不给也能进，但脚本与配方用不了 |
 | 架构 | 不限：纯 Java，无 native 库，armeabi-v7a / arm64-v8a / x86_64 通用 |
 | 已实测 | Android 15 + LSPosed 2.2.1 + KernelSU；其余版本按上表兼容，未逐一跑过 |

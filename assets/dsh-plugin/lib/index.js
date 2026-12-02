@@ -38,9 +38,35 @@ function sh(cmd, timeoutMs) {
   return new Promise(function (resolve) {
     try {
       execFile('sh', ['-c', cmd], { timeout: timeoutMs || 20000 }, function (err, stdout, stderr) {
-        resolve({ ok: !err, out: String(stdout || '') + String(stderr || '') })
+        resolve({ ok: !err, code: err ? (err.code === undefined ? 1 : err.code) : 0, out: String(stdout || '') + String(stderr || '') })
       })
-    } catch (e) { resolve({ ok: false, out: String(e.message) }) }
+    } catch (e) { resolve({ ok: false, code: 1, out: String(e.message) }) }
+  })
+}
+
+// ── 提权通道：root（psh）优先；没有就退 Shizuku / 无线调试的 rish ──
+// 免 root 机器上只有 shell uid：够装 APK、调 provider、读写 /sdcard，
+// 但进不了别的 App 的 /data/user/0 —— 所以免 root 的落盘改走目标 App 的 external files。
+let CHANNEL = null
+async function channel() {
+  if (CHANNEL) return CHANNEL
+  const a = await sh('command -v psh >/dev/null 2>&1 && echo yes', 5000)
+  if (String(a.out).indexOf('yes') >= 0) return (CHANNEL = 'psh')
+  const b = await sh('command -v rish >/dev/null 2>&1 && echo yes', 5000)
+  if (String(b.out).indexOf('yes') >= 0) return (CHANNEL = 'rish')
+  try { if (fs.existsSync('/data/local/tmp/rish')) return (CHANNEL = 'rish-tmp') } catch (e) {}
+  return (CHANNEL = 'none')
+}
+// 用提权通道跑一条安卓侧命令。psh 吃一个字符串参数；rish 用 -c。
+function adb(cmd, timeoutMs) {
+  // 显式指定优先：DSHXPANDH_SH='rish -c'（或任何等价前缀），省得靠探测猜。
+  const forced = String(process.env.DSHXPANDH_SH || '').trim()
+  if (forced) return sh(forced + ' ' + JSON.stringify(cmd), timeoutMs)
+  return channel().then(function (ch) {
+    if (ch === 'psh') return sh('psh ' + JSON.stringify(cmd), timeoutMs)
+    if (ch === 'rish') return sh('rish -c ' + JSON.stringify(cmd), timeoutMs)
+    if (ch === 'rish-tmp') return sh('sh /data/local/tmp/rish -c ' + JSON.stringify(cmd), timeoutMs)
+    return { ok: false, code: 1, out: '没有 psh / rish 通道' }
   })
 }
 
@@ -176,17 +202,34 @@ async function probe(force) {
 // 通过 psh 调模块的 ContentProvider —— 这是唯一能从 proot 碰到 App 私有数据的方式，
 // 且不受 /sdcard 属主/权限影响（文件和 prefs 常常对不上就是这个原因）。
 // 返回 true=写成功。失败不抛，让调用方继续走文件兜底。
-function setSwitch(key, val) {
+// base64 打包一层再交给 provider。
+// 老的 setStr 按第一个 ':' 切 key/value，"scriptOff:某脚本" 会被切成 key="scriptOff"，
+// 真正的键永远写不进去 —— 所以 off/on 一直是「提示成功、实际没生效」（2026-12-02 查到的真 bug）。
+// base64 里没有 ':'、引号、换行，shell 和 Binder 都不会吃掉它。
+function b64(s) { return Buffer.from(String(s), 'utf8').toString('base64') }
+
+const PROV_URI = 'content://io.github.hehe15855.dshxpandh.cfg'
+
+function provCall(method, arg, timeoutMs) {
   return new Promise(function (resolve) {
     try {
-      const v = String(val).replace(/'/g, '')
-      const k = String(key).replace(/'/g, '')
-      const uri = 'content://io.github.hehe15855.dshxpandh.cfg'
-      execFile('psh', ['/system/bin/content call --uri ' + uri + " --method setStr --arg '" + k + ':' + v + "'"], { timeout: 15000 }, function (err, stdout) {
-        resolve(!err && String(stdout || '').indexOf('Result') >= 0)
-      })
+      execFile('psh', ['/system/bin/content call --uri ' + PROV_URI + ' --method ' + method + " --arg '" + arg + "'"],
+        { timeout: timeoutMs || 15000 }, function (err, stdout) {
+          // ok=true 才算写成功；老模块不认识新方法时返回空 Bundle，按失败处理，让调用方走文件兜底
+          resolve(!err && String(stdout || '').indexOf('ok=true') >= 0)
+        })
     } catch (e) { resolve(false) }
   })
+}
+
+function setSwitch(key, val) {
+  return provCall('setKV', b64(key) + ':' + b64(val))
+}
+
+// 脚本必须写进模块 prefs 才会被注入：模块读的是 script:<名字> 这批键，不扫 scripts/ 目录。
+// 以前 add 只写文件，于是「提示成功、页面毫无反应」。
+function setScript(name, code) {
+  return provCall('setScript', b64(name) + ':' + b64(code), 30000)
 }
 
 // 读开关：优先问 App 内部，失败再看文件。
@@ -202,6 +245,24 @@ function getSwitch(key, filePath) {
         resolve(filePath ? fs.existsSync(filePath) : false)
       })
     } catch (e) { resolve(filePath ? fs.existsSync(filePath) : false) }
+  })
+}
+
+// 模块的 provider 此刻能不能调（一次实时探测，不走缓存）。
+// 实测：普通内存回收不影响 —— ContentProvider 会冷启动把模块进程拉起来；
+// 只有被 force-stop（刚装完新版、手动强停）才会回 Unknown authority。
+// 这一项只回答「要不要去点一下模块 App」，不代表模块好坏。
+function provAlive() {
+  return new Promise(function (resolve) {
+    try {
+      execFile('psh', ['/system/bin/content call --uri ' + PROV_URI + ' --method getStr --arg stealth'],
+        { timeout: 8000 }, function (err, stdout) {
+          const out = String(stdout || '')
+          if (err && out.length === 0) return resolve(null)
+          if (out.indexOf('Unknown authority') >= 0) return resolve(false)
+          resolve(out.indexOf('v=') >= 0)
+        })
+    } catch (e) { resolve(null) }
   })
 }
 
@@ -318,14 +379,21 @@ export function apply(ctx) {
 
   safeRegister({
     name: 'dshxpandh_status',
-    description: '查对接状态：模块版本、root 可用性、控制目录、注入总开关、脚本数、隐身与自动清理是否在跑。开关状态以「模块 App 内部（prefs）」为准，经 provider 读取，不受 /sdcard 权限影响；文件只作兜底。做任何 DSHxpandh 操作前先查，或用户问「连没连 / 能不能用 / 有没有留痕」。',
+    description: '查对接状态：模块版本、提权通道（root / Shizuku / 无）、控制目录、注入总开关、脚本数、隐身与自动清理。配置以模块 App 内部（prefs）为准；免 root 且 provider 不通时读目标 App external files 里的 settings.json。做任何 DSHxpandh 操作前先查，或用户问「连没连 / 能不能用 / 有没有留痕」。',
     parameters: { type: 'object', properties: {} },
     output: textOut(),
     async execute() {
       const s = await probe(true)
       const lines = []
       lines.push('模块: ' + (s.installed ? ('已装 ' + (s.version || '')) : '未安装'))
+      const ch = await channel()
+      lines.push('通道: ' + (ch === 'psh' ? 'root（psh）'
+        : ch === 'none' ? '无（psh 与 rish 都没有：只能看，不能注入/装包）'
+        : 'Shizuku / 无线调试（' + ch + '，shell 权限：能装包、能调配置，进不了别人私有目录）'))
       lines.push('Root: ' + (s.root ? 'psh 可用' : '不可用（注入改走共享文件；装 APK 需要它）'))
+      const prov = await provAlive()
+      lines.push('模块可调: ' + (prov === null ? '不知道（psh 不可用）'
+        : prov ? '是' : '否 —— 打开一次模块 App 就恢复（刚装完新版会这样，不是坏了）'))
       lines.push('控制目录: ' + s.dir + (fs.existsSync(s.dir) ? '' : ' (不存在)'))
       lines.push('注入总开关: ' + (fs.existsSync(s.dir + '/off') ? '已关' : '开'))
       const ss = scripts()
@@ -340,7 +408,7 @@ export function apply(ctx) {
 
   safeRegister({
     name: 'dshxpandh_script',
-    description: '脚本层：往控制目录 scripts/ 放 .js，几秒内自动注入所有已登记 WebView（标准 / 腾讯 XWeb / Chromium），不用重启 App。改页面、去广告弹窗、改样式、拦请求优先用它。脚本必须幂等——页面重绘会反复执行，重复插入不能有副作用（内置示例的做法是直接 append style，插多次也无害）。',
+    description: '脚本层：写进模块 prefs（脚本真正加载的地方），并留一份到控制目录 scripts/。几秒内注入所有已登记 WebView（标准 / 腾讯 XWeb / Chromium），不用重启 App。改页面、去广告弹窗、改样式、拦请求优先用它。脚本必须幂等——页面重绘会反复执行，重复插入不能有副作用。免 root 读不到 prefs 时，会退到 external files 里那份目录。',
     parameters: {
       type: 'object',
       properties: {
@@ -368,13 +436,18 @@ export function apply(ctx) {
         if (!code) throw new Error('add 需要 code')
         fs.writeFileSync(full, code, 'utf8')
         try { if (fs.existsSync(full + '.off')) fs.unlinkSync(full + '.off') } catch (e) {}
-        return '已写入 ' + full + '（' + code.length + ' 字节），3 秒内注入到已登记页面'
+        // 真正会被注入的是模块 prefs 里的 script:<名字>，不是这个文件 ——
+        // 模块已经不扫 scripts/ 目录了。以前只写文件，所以「add 成功、页面毫无反应」。
+        const synced = await setScript(nm, code)
+        return '已写入 ' + full + '（' + code.length + ' 字节）'
+          + (synced ? '，已同步到模块' : '（仅文件，模块未响应）') + '，3 秒内注入到已登记页面'
       }
       if (act === 'remove') {
         if (!fs.existsSync(full)) throw new Error('不存在: ' + nm)
         fs.unlinkSync(full)
         try { if (fs.existsSync(full + '.off')) fs.unlinkSync(full + '.off') } catch (e) {}
-        return '已删除 ' + nm
+        const synced = await setScript(nm, '')
+        return '已删除 ' + nm + (synced ? '（已从模块移除）' : '（文件已删，模块未响应）')
       }
       if (act === 'off') {
         if (!fs.existsSync(full)) throw new Error('不存在: ' + nm)
@@ -397,7 +470,7 @@ export function apply(ctx) {
 
   safeRegister({
     name: 'dshxpandh_inject',
-    description: '命令层：只对指定 App 下发一次性 JS。有 root 写该 App 私有目录，隐身开着也能用；没 root 写控制目录共享文件，隐身开着会被拒绝。注意：拿到 root 且隐身开启时，这些共享文件会被自动清掉（那时命令已改走私有目录，不会断）。要全部 App 生效用 dshxpandh_script。',
+    description: '命令层：只对指定 App 下发一次性 JS。有 root 写该 App 私有目录，隐身开着也能用；只有 Shizuku 或什么都没有时写控制目录共享文件（shell 进不了私有目录），隐身开着会被拒绝。注意：拿到 root 且隐身开启时，这些共享文件会被自动清掉（那时命令已改走私有目录，不会断）。要全部 App 生效用 dshxpandh_script。',
     parameters: {
       type: 'object',
       properties: {
@@ -441,7 +514,7 @@ export function apply(ctx) {
 
   safeRegister({
     name: 'dshxpandh_logs',
-    description: '读模块 emit 的结果行（hooked / IN / OUT / OVR / ACT / ready）。优先读模块落盘的日志 <目标App>/files/dshxpandh-hook.log（最准，含 IN/OUT 参数），没有时退回 lspd 模块日志。',
+    description: '读模块 emit 的结果行（hooked / IN / OUT / OVR / ACT / ready，含 IN/OUT 参数）。按可用性依次读：目标 App 私有 files/dshxpandh-hook.log（root 进得去，最全）、免 root 落在 external files 的 logs/<包>.log、最后是 lspd 模块日志。',
     parameters: {
       type: 'object',
       properties: {
@@ -457,10 +530,13 @@ export function apply(ctx) {
       // 关键词在 node 侧过滤：拼进 shell 会被空格/引号拆坏（原来用双引号包，含空格就失效）
       // 模块把 emit 结果写进目标 App 自己的 files/dshxpandh-hook.log（/data/user/0 与 /data/data 各一份软链），
 // 那份最全（含 IN/OUT 的参数与返回值）；lspd 的 XposedBridge.log 只是兜底。
-const base = 'for f in /data/user/0/*/files/dshxpandh-hook.log /data/data/*/files/dshxpandh-hook.log; do ' +
+// 免 root 那一份在目标 App 的 external files 里：shell 属 ext_data_rw 组，读得到；
+// 私有目录那份要 root 才进得去，所以两处一起扫，谁有读谁。
+const base = 'for f in /data/user/0/*/files/dshxpandh-hook.log /data/data/*/files/dshxpandh-hook.log ' +
+  '/sdcard/Android/data/*/files/dshxpandh/logs/*.log; do ' +
   '[ -f "$f" ] && tail -n 4000 "$f"; done 2>/dev/null; ' +
   'tail -n 2000 /data/adb/lspd/log/modules*.log 2>/dev/null'
-      const r = await sh('psh ' + JSON.stringify(base) + ' 2>&1', 30000)
+      const r = await adb(base + ' 2>&1', 30000)
       let rows = String(r.out || '').split(String.fromCharCode(10))
       if (kw) {
         const k = kw.toLowerCase()
@@ -468,6 +544,61 @@ const base = 'for f in /data/user/0/*/files/dshxpandh-hook.log /data/data/*/file
       }
       const t = rows.slice(-n).join(String.fromCharCode(10)).trim()
       return t || '没有日志（模块未激活，或日志被 max_logs 封顶）'
+    }
+  })
+
+  safeRegister({
+    name: 'dshxpandh_seed',
+    description: '免 root 下发配置：把隐身、注入开关、这个 App 的开关与脚本写成 settings.json + scripts/*.js，落到目标 App 的 external files（/sdcard/Android/data/<包>/files/dshxpandh）。目录不在这里建（属主必须是目标 App 自己，它启动时会 mkdirs；不存在会提示先启动一次）。只写文件并 chmod 0664，靠 ext_data_rw 组让两边都读得到。root 环境用不上（控制目录本来就通）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        pkg: { type: 'string', description: '目标 App 包名' }
+      },
+      required: ['pkg']
+    },
+    output: textOut(),
+    async execute(args) {
+      const pkg = String(args && args.pkg || '').trim()
+      if (!pkg) throw new Error('pkg 必填')
+      const ch = await channel()
+      if (ch === 'none') throw new Error('没有 psh / rish，写不了 external files')
+      const base = '/sdcard/Android/data/' + pkg + '/files/dshxpandh'
+      const cfg = {}
+      cfg.stealth = (await getSwitch('stealth', ROOT + '/stealth')) ? '1' : '0'
+      cfg.off = fs.existsSync(ROOT + '/off') ? '1' : '0'
+      const inj = await getSwitch('inj_' + pkg, '')
+      if (inj !== null && inj !== undefined && inj !== '') cfg['inj_' + pkg] = String(inj)
+      const json = JSON.stringify(cfg)
+      const q = function (s) { return JSON.stringify(s) }
+      // 目录不在这里建：属主必须是目标 App 自己（它启动时会 mkdirs）。
+      // 用 shell 建出来的目录属主是 shell，App 不在 ext_data_rw 组里，反而进不去。
+      let cmd = '[ -d ' + q(base) + " ] || { echo __NO_DIR__; exit 9; }"
+        + '; echo ' + q(Buffer.from(json, 'utf8').toString('base64'))
+        + ' | base64 -d > ' + q(base + '/settings.json')
+        + ' && chmod 0664 ' + q(base + '/settings.json')
+      const pushed = []
+      try {
+        for (const s of scripts()) {
+          try {
+            const code = fs.readFileSync(ROOT + '/scripts/' + s.name, 'utf8')
+            cmd += ' && echo ' + q(Buffer.from(code, 'utf8').toString('base64'))
+              + ' | base64 -d > ' + q(base + '/scripts/' + s.name)
+              + ' && chmod 0664 ' + q(base + '/scripts/' + s.name)
+            pushed.push(s.name)
+          } catch (e) {}
+        }
+      } catch (e) {}
+      const r = await adb(cmd, 30000)
+      const out = String(r.out || '')
+      if (out.indexOf('__NO_DIR__') >= 0) {
+        return '目标 App 还没有自己的 dshxpandh 目录：先启动它一次（模块会建好目录），再跑这次下发。'
+          + String.fromCharCode(10) + '目录：' + base
+      }
+      return (r.ok ? '已下发到 ' + base : '下发失败：' + out.trim())
+        + String.fromCharCode(10) + '配置：' + json
+        + (pushed.length ? String.fromCharCode(10) + '脚本：' + pushed.join(', ') : '')
+        + String.fromCharCode(10) + '目标 App 重启后生效（它读的是自己 external files 里的这份）。'
     }
   })
 
@@ -537,11 +668,12 @@ const base = 'for f in /data/user/0/*/files/dshxpandh-hook.log /data/data/*/file
       text: [
         '本机装有 DSHxpandh（LSPosed 模块），能看见并操作别的 App 的网页层：',
         '改 DOM 与样式、去广告弹窗、拦 fetch/XHR、改接口返回、hook 页面函数、读 localStorage；',
-        '覆盖标准 WebView / 腾讯 XWeb / Chromium。新功能不必等工具更新，把 .js 放脚本目录 3 秒内自动注入；',
+        '覆盖标准 WebView / 腾讯 XWeb / Chromium。新功能用 dshxpandh_script 写入，3 秒内注入；',
         '只针对单个 App 或要传参，用 dshxpandh_inject（__MATCH__ / __VAL__ 占位）。',
-        '改 Java 方法（参数、返回值、静态方法、Cookie）：用 hookctl——模块 APK 内 assets/tools/hookctl.mjs，解压后 node 直接跑。带 --pkg 时写目标 App 私有的 #ext（优先级最高，不会被别的配置盖住），不带则写 /sdcard/DSHxpandh/config.json；两者都等价于在模块 UI 配方页填 class + method + mode。',
+        '改 Java 方法（参数、返回值、静态方法、Cookie）：用 hookctl（模块 APK 内 assets/tools/hookctl.mjs，解压后 node 直接跑）。带 --pkg 写目标 App 的 #ext（优先级最高），不带写 /sdcard/DSHxpandh/config.json；都等价于 UI 配方页填 class + method + mode。',
         '用户说「改某个 App 的页面 / 去广告 / 改样式 / 拦请求 / 抓接口」时：先 dshxpandh_status 查通道，再 dshxpandh_script。',
-        '边界：模块须在 LSPosed 启用并勾选目标 App。',
+        '边界：模块须在 LSPosed 启用并勾选，或给目标 App 打 NPatch / LSPatch 补丁。',
+        '免 root 时目标进程读不到 /sdcard：控制目录在目标 App 自己的 /sdcard/Android/data/<包>/files/dshxpandh，配置与脚本用 dshxpandh_seed 下发（先启动一次目标 App，目录要它自己建），日志用 dshxpandh_logs 读那一份。',
       ].join(''),
     })
   })

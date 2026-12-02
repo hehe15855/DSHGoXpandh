@@ -38,15 +38,112 @@ public class HookEntry {
     private static final String SELF = "io.github.hehe15855.dshxpandh";
     /** 调试日志开关：从 prefs 的 debugLog 读，隐身开着也能输出日志 */
     private static boolean DEBUG_LOG = false;
-    private static final String VER = "v249";
+    private static final String VER = "v264";
+    /**
+     * 免 root 的公共落点：目标 App 自己的 external files。
+     * 为什么是它：NPatch / LSPatch 把模块塞进目标 APK 后，目标进程没有存储权限，
+     * /sdcard/DSHxpandh 读写都被拒；但 /sdcard/Android/data/<自己的包>/files 对自己免权限，
+     * 而 Shizuku（shell uid）也读得到、写得进 —— 这是 root 与免 root 唯一的交集。
+     * 配置、脚本、日志、心跳都从这里互通，两条路都不用改对方的代码。
+     */
+    private static final String EXT_ROOT = extRoot();
     // 控制目录：统一为 /sdcard/DSHxpandh（单一目录，不做多候选）
     private static final String ROOT = pickRoot();
+    /**
+     * 控制目录。
+     * root / LSPosed 下就是 /sdcard/DSHxpandh（单一目录，不做多候选）；
+     * 免 root（NPatch / LSPatch 这类把模块塞进目标 APK 的方案）时目标 App 没有存储权限，
+     * /sdcard 对它是 Permission denied —— 2026-12-02 实测 com.ghostlock.app 只申请了 INTERNET，
+     * run-as 读 /sdcard/DSHxpandh 直接被拒。写不进去就退到自己的私有 files/dshxpandh，
+     * 否则心跳、日志、alive 全部落空，表现就是「模块明明在跑，界面一直说没连上」。
+     */
     private static String pickRoot() {
         java.io.File gen = new java.io.File("/sdcard/DSHxpandh");
         if (!gen.exists()) { try { gen.mkdirs(); } catch (Throwable t) {} }
-        // 建不出来也返回统一路径，不要回落到 /sdcard/Download/DSHxpandh：
-        // 两个目录并存时读写会分叉，查问题时最容易被误导成「模块没写文件」。
+        if (gen.isDirectory() && gen.canWrite()) return gen.getPath();
+        // ② 免 root：自己的 external files。Shizuku 能读写，模块自己也能，两边不必同 uid。
+        if (EXT_ROOT.length() > 0) {
+            try {
+                java.io.File e = new java.io.File(EXT_ROOT);
+                if (!e.exists()) e.mkdirs();
+                // scripts/ 也要这里建：属主必须是目标 App 自己。
+                // 由 Shizuku（shell）建的话属主是 shell、组 ext_data_rw，App 不在组里就进不去 ——
+                // 那目录等于白建。App 建好之后 shell 反而写得进（组权限），两边都通。
+                try { java.io.File se = new java.io.File(EXT_ROOT + "/scripts"); if (!se.exists()) se.mkdirs(); } catch (Throwable t) {}
+                if (e.isDirectory() && e.canWrite()) return e.getPath();
+            } catch (Throwable t) {}
+        }
+        String own = ownPackage();
+        if (own != null && own.length() > 0) {
+            java.io.File priv = new java.io.File("/data/user/0/" + own + "/files/dshxpandh");
+            try { priv.mkdirs(); } catch (Throwable t) {}
+            // 私有目录也进不去就回 /sdcard 老路径：路径可预期，别落到 Download 旧目录
+            if (priv.isDirectory() && priv.canWrite()) return priv.getPath();
+        }
         return gen.getPath();
+    }
+
+    /** 当前进程的包名：/proc/self/cmdline 第一段，去掉 :子进程 后缀。 */
+    private static String ownPackage() {
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline");
+            byte[] buf = new byte[256];
+            int n = in.read(buf);
+            in.close();
+            if (n <= 0) return null;
+            int end = 0;
+            while (end < n && buf[end] != 0) end++;
+            String s = new String(buf, 0, end, "UTF-8");
+            int c = s.indexOf(':');
+            String p = c > 0 ? s.substring(0, c) : s;
+            return p.trim();
+        } catch (Throwable t) { return null; }
+    }
+
+    /** 自己的 external files 下的控制目录；拿不到包名就返回空串（调用方按不可用处理）。 */
+    private static String extRoot() {
+        String own = ownPackage();
+        if (own == null || own.length() == 0) return "";
+        return "/sdcard/Android/data/" + own + "/files/dshxpandh";
+    }
+
+    /** settings.json 的缓存：文件没变就不重复解析（这个函数在开关读取的热路径上）。 */
+    private static volatile long SETTINGS_MTIME = -1L;
+    private static volatile java.util.Map<String, Object> SETTINGS_CACHE = null;
+
+    /**
+     * 从控制目录的 settings.json 读一个键。
+     * 这是免 root 的最后一条活路：xsp 与 provider 在 NPatch/LSPatch 里都可能不可用，
+     * 而 Shizuku 能往 external files 写文件 —— 配置就落成这个 json，目标进程自己读。
+     * 值统一用字符串（\"1\"/\"0\"），与 prefs 的约定一致，省掉布尔/数字两套比较。
+     */
+    private static String settingsValue(String key) {
+        try {
+            java.io.File f = new java.io.File(ROOT + "/settings.json");
+            if (!f.exists() || f.length() == 0) return null;
+            long mt = f.lastModified();
+            if (mt != SETTINGS_MTIME || SETTINGS_CACHE == null) {
+                java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
+                StringBuilder sb = new StringBuilder();
+                String ln;
+                while ((ln = r.readLine()) != null) sb.append(ln).append('\n');
+                r.close();
+                Object o = MiniJson.parse(sb.toString());
+                java.util.Map<String, Object> m = new java.util.LinkedHashMap<String, Object>();
+                if (o instanceof java.util.Map) {
+                    for (java.util.Map.Entry<?, ?> en : ((java.util.Map<?, ?>) o).entrySet()) {
+                        if (en.getKey() == null) continue;
+                        m.put(String.valueOf(en.getKey()), en.getValue());
+                    }
+                }
+                SETTINGS_CACHE = m;
+                SETTINGS_MTIME = mt;
+            }
+            Object v = SETTINGS_CACHE.get(key);
+            if (v == null) return null;
+            if (v instanceof Boolean) return ((Boolean) v).booleanValue() ? "1" : "0";
+            return String.valueOf(v);
+        } catch (Throwable t) { return null; }
     }
     private static final char[] HEX = "0123456789abcdef".toCharArray();
     // 全局注入开关：这两个文件任一存在即停掉 JS 注入（删掉即恢复）
@@ -163,6 +260,8 @@ public class HookEntry {
 
     /** 已经起过心跳的包，避免同一进程重复起线程 */
     private static final java.util.Set<String> BEATING = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+    /** 当前进程的包名：emit 里把 "cfg" 这种占位名改写成它，否则日志写不出去。 */
+    private static volatile String CUR_PKG = null;
 
     /** 每 60 秒把 alive-<pkg> 的时间戳刷新一次，让「运行状态」有实时依据。 */
     private static void beat(final File f, final String procName, final String pkg) {
@@ -173,14 +272,24 @@ public class HookEntry {
                 @Override
                 public void run() {
                     int pid = android.os.Process.myPid();
+                    // root 那条路启动时就写了一次 alive 文件；免 root 没有文件可写，
+                    // 先立刻报一次，别让界面空等一分钟才亮
+                    if (f == null) reportBeat(pkg, procName, pid);
                     while (true) {
                         try {
                             Thread.sleep(60000L);
-                            try {
-                                FileOutputStream fo = new FileOutputStream(f, false);
-                                fo.write((System.currentTimeMillis() + "\n" + procName + "\n" + pid).getBytes("UTF-8"));
-                                fo.close();
-                            } catch (Throwable te) { /* 写失败下一轮再试 */ }
+                            boolean wrote = false;
+                            if (f != null) {
+                                try {
+                                    FileOutputStream fo = new FileOutputStream(f, false);
+                                    fo.write((System.currentTimeMillis() + "\n" + procName + "\n" + pid).getBytes("UTF-8"));
+                                    fo.close();
+                                    wrote = true;
+                                } catch (Throwable te) { /* 写失败下一轮再试 */ }
+                            }
+                            // 文件写不出去（免 root / 无存储权限）就改走 provider，
+                            // 否则界面手上一条注入证据都没有，只能显示「没连上」
+                            if (!wrote) reportBeat(pkg, procName, pid);
                         } catch (Throwable tt) { return; }
                     }
                 }
@@ -269,7 +378,13 @@ public class HookEntry {
                     "getStr", key, null);
             if (b == null) return null;
             return b.getString("v");
-        } catch (Throwable t) { return null; }
+        } catch (Throwable t) { }
+        // ④ 控制目录的 settings.json：免 root 下 xsp / provider / xml 全都不通时，只剩这条路
+        try {
+            String v = settingsValue(key);
+            if (v != null) return v;
+        } catch (Throwable t) { }
+        return null;
     }
 
     /** 直接解析 /data/user/<u>/<pkg>/shared_prefs/dshxpandh.xml，取 <string name="key">值</string>。 */
@@ -346,9 +461,181 @@ public class HookEntry {
     }
 
     /**
+     * 启动探测：目标进程到底能碰到哪几条配置通道，分开报清楚。
+     * 为什么要有：2026-12-02 在 NPatch 里只看到 stealthOn=true，分不清它是真读到了
+     * provider，还是走了远程 prefs（xsp），还是内部兜底。三条路在无 root 下的可用性完全不同，
+     * 混在一起查，最后一定是按错误的假设改代码。这条日志只写自己的文件，不走日志系统。
+     */
+    /** 探测专用落盘：直接写目标 App 私有目录的 hook 日志，不受隐身静默与日志预算影响。 */
+    private static void probeLine(String pkg, String msg) {
+        hookFile(pkg, msg);
+    }
+
+    private static void probeChannels(final String pkg) {
+        probeOnce(pkg, "early");
+        // 3 秒后再探一次：模块入口常常早于 Application attach，那一刻 currentApplication()
+        // 还是 null，provider 压根没机会试 —— 只测一次会把「还没准备好」误判成「不通」。
+        try {
+            Thread tp = new Thread(new Runnable() {
+                public void run() {
+                    try { Thread.sleep(3000L); } catch (Throwable t) { }
+                    probeOnce(pkg, "late");
+                    lateSync(pkg);
+                }
+            }, "dshxpandh-probe");
+            tp.setDaemon(true);
+            tp.start();
+        } catch (Throwable t) { }
+    }
+
+    /**
+     * 探一次三条通道。
+     * 第一版探针的两个坑（2026-12-02 实测踩到）：① provider 在 ctx==null 时被写成 false，
+     * 其实根本没试；② xsp 拿 scriptIndex 当探针，而没装脚本时那个键不存在 —— 假阴性，
+     * 差点据此得出「远程 prefs 也不通」。现在 ctx 缺失单独记 SKIP，xsp 换用一个一定存在的键。
+     */
+    private static void probeOnce(String pkg, String tag) {
+        android.content.Context ctx = null;
+        try { ctx = XpBridge.currentApplication(); } catch (Throwable t) { }
+        probeLine(pkg, "probe-ch[" + tag + "] ctx=" + (ctx != null));
+        // ① ContentProvider（Binder 跨 uid 调用）
+        if (ctx == null) {
+            probeLine(pkg, "probe-ch[" + tag + "] provider=SKIP(no ctx)");
+        } else {
+            try {
+                android.os.Bundle b = ctx.getContentResolver().call(
+                        android.net.Uri.parse("content://" + DshxpandhProvider.AUTHORITY), "has", "stealth", null);
+                probeLine(pkg, "probe-ch[" + tag + "] provider=" + (b != null && b.containsKey("v")));
+            } catch (Throwable t) {
+                probeLine(pkg, "probe-ch[" + tag + "] provider=FAIL " + t.getClass().getSimpleName() + ":" + t.getMessage());
+            }
+        }
+        // ② 远程 prefs（框架映射模块 App 的 prefs 文件）。stealth 一定存在，别拿可选键当探针
+        try {
+            String v = xspStr("stealth");
+            probeLine(pkg, "probe-ch[" + tag + "] xsp=" + (v == null ? "null" : "'" + v + "'"));
+        } catch (Throwable t) {
+            probeLine(pkg, "probe-ch[" + tag + "] xsp=FAIL " + t.getClass().getSimpleName());
+        }
+        // ③ 自己的控制目录
+        try {
+            java.io.File d = new java.io.File(ROOT);
+            boolean mk = d.isDirectory() || d.mkdirs();
+            probeLine(pkg, "probe-ch[" + tag + "] root=" + ROOT + " mk=" + mk + " w=" + d.canWrite());
+        } catch (Throwable t) {
+            probeLine(pkg, "probe-ch[" + tag + "] root=FAIL " + t.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * ctx 就绪后回读一次真实配置，和启动时的判断对账。
+     * 启动那一刻 currentApplication() 还是 null（2026-12-02 实测：early ctx=false，3 秒后才 true），
+     * 所以隐身开关、这个 App 的注入开关在启动期只能落到默认值。已经装上的 hook 撤不回来，
+     * 能做的只有两件：①把不一致明确写出来，别再让「界面显示关、实际在隐」无声发生；
+     * ②脚本/命令这些运行期还会重读的通道，交给它们自己自愈。
+     */
+    private static void lateSync(String pkg) {
+        android.content.Context ctx = null;
+        try { ctx = XpBridge.currentApplication(); } catch (Throwable t) { }
+        if (ctx == null) {
+            probeLine(pkg, "probe-ch[late] ctx 仍不可用：启动期配置全按默认值");
+            return;
+        }
+        String sv = null;
+        try { sv = prefsCallStr("getStr", "stealth"); } catch (Throwable t) { }
+        probeLine(pkg, "probe-ch[late] 对账 stealth 界面=" + sv + " 启动时=" + LAST_KNOWN_STEALTH);
+        boolean uiOn = "1".equals(sv);
+        boolean uiOff = "0".equals(sv);
+        if (LAST_KNOWN_STEALTH != null && (uiOn || uiOff)
+                && uiOn != LAST_KNOWN_STEALTH.booleanValue()) {
+            probeLine(pkg, "probe-ch[late] MISMATCH stealth：开关与启动判断不一致，重启这个 App 才生效");
+        }
+        try {
+            String idx = prefsCallStr("getStr", "scriptIndex");
+            probeLine(pkg, "probe-ch[late] scriptIndex=" + (idx == null ? "null" : idx));
+        } catch (Throwable t) { }
+        try {
+            String inj = prefsCallStr("getStr", "inj_" + pkg);
+            probeLine(pkg, "probe-ch[late] inj_" + pkg + "=" + inj);
+        } catch (Throwable t) { }
+    }
+
+    /**
+     * 心跳的免 root 通道：/sdcard 写不进去时改从 provider 报给模块 App。
+     * 目标进程碰不到模块的私有目录，但 content:// 跨 uid 是通的 —— 隐身的 prefs 读取走的就是这条路
+     * （这次 NPatch 里 stealthOn 读到 true 而没进 fallback，就是它通的证据）。
+     * key 用 beat|<包名>：provider 的 setStr 按第一个 ':' 切 key/value，所以 key 里不能带 ':'；
+     * value 是「时间戳|进程名|pid」。
+     */
+    private static void reportBeat(String pkg, String procName, int pid) {
+        if (pkg == null || pkg.length() == 0 || CFG_PROVIDER_DEAD) return;
+        try {
+            android.content.Context ctx = XpBridge.currentApplication();
+            if (ctx == null) return;
+            ctx.getContentResolver().call(
+                    android.net.Uri.parse("content://" + DshxpandhProvider.AUTHORITY),
+                    "setStr",
+                    "beat|" + pkg + ":" + System.currentTimeMillis() + "|" + safe(procName) + "|" + pid,
+                    null);
+        } catch (Throwable t) {
+            if (String.valueOf(t.getMessage()).indexOf("Unknown authority") >= 0) CFG_PROVIDER_DEAD = true;
+        }
+    }
+
+    /**
      * 内置脚本：直接从模块 APK 的 assets/scripts/ 读。
      * 这样 /sdcard 上不用放副本，用户想加自己的再放那儿。
      */
+    private static volatile boolean APK_MISS_LOGGED = false;
+
+    /**
+     * 从宿主 APK 里找被塞进去的模块 APK（LSPatch embed：assets/lspatch/modules/*.apk），
+     * 再读它里面的 assets/scripts。免 root 下这是内置脚本唯一不依赖 root 的来源。
+     * NPatch 不留嵌套 APK，这时候只能靠控制目录的 scripts/（Shizuku 放）或 prefs。
+     */
+    private static void readEmbeddedModuleScripts(java.util.Map<String, String> m) {
+        java.util.zip.ZipFile host = null;
+        try {
+            String hp = HookEntry.class.getProtectionDomain().getCodeSource().getLocation().getPath();
+            if (hp == null || hp.length() == 0) return;
+            if (hp.startsWith("file:")) hp = hp.substring(5);
+            java.io.File hf = new java.io.File(java.net.URLDecoder.decode(hp, "UTF-8"));
+            if (!hf.exists()) return;
+            host = new java.util.zip.ZipFile(hf);
+            java.util.Enumeration<? extends java.util.zip.ZipEntry> es = host.entries();
+            while (es.hasMoreElements()) {
+                java.util.zip.ZipEntry e = es.nextElement();
+                String n = e.getName();
+                if (n == null) continue;
+                if (n.indexOf("lspatch/modules/") < 0 && n.indexOf("assets/modules/") < 0) continue;
+                if (!n.toLowerCase().endsWith(".apk")) continue;
+                java.io.InputStream is = null;
+                java.util.zip.ZipInputStream zi = null;
+                try {
+                    is = host.getInputStream(e);
+                    zi = new java.util.zip.ZipInputStream(is);
+                    java.util.zip.ZipEntry ze;
+                    while ((ze = zi.getNextEntry()) != null) {
+                        String zn = ze.getName();
+                        if (zn == null || !zn.startsWith("assets/scripts/") || !zn.endsWith(".js")) continue;
+                        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[4096];
+                        int k;
+                        while ((k = zi.read(buf)) > 0) bo.write(buf, 0, k);
+                        m.put(zn.substring("assets/scripts/".length()), new String(bo.toByteArray(), "UTF-8"));
+                    }
+                } catch (Throwable t) {
+                } finally {
+                    if (zi != null) { try { zi.close(); } catch (Throwable t) { } }
+                    if (is != null) { try { is.close(); } catch (Throwable t) { } }
+                }
+            }
+        } catch (Throwable t) {
+        } finally {
+            if (host != null) { try { host.close(); } catch (Throwable t) { } }
+        }
+    }
+
     /** 在 /data/app 下按包名前缀找模块自己的 base.apk（整个目录 world-readable，目标进程也读得到） */
     private static String findModuleApk() {
         try {
@@ -373,6 +660,26 @@ public class HookEntry {
     private static java.util.Map<String, String> builtinScripts() {
         java.util.Map<String, String> m = new java.util.LinkedHashMap<String, String>();
         java.util.zip.ZipFile z = null;
+        // ⓪ 控制目录的 scripts/ —— 只在免 root 下扫。
+        //    /sdcard/DSHxpandh/scripts 那条路用户明确关过（丢个 .js 进去就自动生效，不想要）；
+        //    免 root 时这里是 external files，Shizuku 唯一能放脚本的位置，没有第二条路可走。
+        if (!"/sdcard/DSHxpandh".equals(ROOT)) try {
+            java.io.File sd = new java.io.File(SCRIPTS_DIR);
+            java.io.File[] fs = sd.listFiles();
+            if (fs != null) for (java.io.File f : fs) {
+                if (f == null || !f.isFile()) continue;
+                String n = f.getName();
+                if (!n.endsWith(".js")) continue;
+                try {
+                    java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
+                    StringBuilder sb = new StringBuilder();
+                    String ln;
+                    while ((ln = r.readLine()) != null) sb.append(ln).append('\n');
+                    r.close();
+                    m.put(n, sb.toString());
+                } catch (Throwable t2) { }
+            }
+        } catch (Throwable t) { }
         try {
             String apk = null;
             try {
@@ -388,8 +695,18 @@ public class HookEntry {
                     emit("cfg", "apk-from-pref ok");
                 } else {
                     String found = findModuleApk();
-                    emit("cfg", "apk-fallback " + (found == null ? "null" : found));
-                    if (found == null) return m;
+                    if (found == null) {
+                        // 免 root：模块 APK 可能根本不在 /data/app（NPatch 合并 dex/so，LSPatch embed 塞进宿主 APK）。
+                        // 先从宿主 APK 的 assets/lspatch/modules/ 里取它的 assets/scripts —— 不需要 root，也不需要模块 App。
+                        int before = m.size();
+                        try { readEmbeddedModuleScripts(m); } catch (Throwable te) { }
+                        if (!APK_MISS_LOGGED) {
+                            APK_MISS_LOGGED = true;
+                            // 只打一次：这个方法在网页 hook 里每 2.5 秒被调一次，逐次打会把日志刷满
+                            emit("cfg", "apk-fallback null（embedded 脚本 " + (m.size() - before) + " 个）");
+                        }
+                        return m;
+                    }
                     apk = found;
                 }
             }
@@ -524,6 +841,13 @@ public class HookEntry {
             Boolean bv = prefsCallBool("getBool", key);
             if (bv != null) { LAST_KNOWN.put(key, bv); return bv.booleanValue(); }
         } catch (Throwable t) { }
+        // ③ 免 root：xsp 与 provider 都不通时，控制目录的 settings.json 是唯一活路。
+        //    放在缓存之前 —— 缓存是上一个状态，配置改过就该用新的。
+        try {
+            String jv = settingsValue(key);
+            if ("1".equals(jv)) { LAST_KNOWN.put(key, Boolean.TRUE); return true; }
+            if ("0".equals(jv)) { LAST_KNOWN.put(key, Boolean.FALSE); return false; }
+        } catch (Throwable t) { }
         Boolean last = LAST_KNOWN.get(key);
         if (last != null) {
             // 两条活路都没给答案，退到本进程上次读到的真实值。
@@ -585,6 +909,13 @@ public class HookEntry {
             if (new File(ROOT + "/nostealth").exists()) { LAST_KNOWN_STEALTH = Boolean.FALSE; return false; }
             if (new File(ROOT + "/stealth").exists()) { LAST_KNOWN_STEALTH = Boolean.TRUE; return true; }
         } catch (Throwable t) { }
+        // 免 root：xsp / provider / 文件全不通，settings.json 是最后一条活路。
+        // root 下走不到这里（上面文件那层已经命中），行为不变。
+        try {
+            String jv = settingsValue("stealth");
+            if ("1".equals(jv)) { LAST_KNOWN_STEALTH = Boolean.TRUE; return true; }
+            if ("0".equals(jv)) { LAST_KNOWN_STEALTH = Boolean.FALSE; return false; }
+        } catch (Throwable t) { }
         // 本进程上次读到的真实值：优先级在文件之后、默认值之前
         if (LAST_KNOWN_STEALTH != null) return LAST_KNOWN_STEALTH.booleanValue();
         Boolean xv = xspBool("stealth");
@@ -619,6 +950,7 @@ public class HookEntry {
      */
     void handlePackage(String pkg, ClassLoader cl, String procName) {
         LOADED = true;
+        CUR_PKG = pkg;
         try {
             if (pkg == null || cl == null) return;
             emit(pkg, "handlePackage enter proc=" + procName);
@@ -634,6 +966,8 @@ public class HookEntry {
             //   检测器会跑在 :push / :downloads / :sandbox 这些子进程里，
             //   而下面的 process=main 过滤会让子进程提前返回 —— 那样子进程就完全没隐身了。
             //   代价是每个子进程多挂 ~20 处 hook，可以接受（比被检测到划算）。
+            // 先把自己能碰到的通道报出来，后面任何「读不到配置」的判断都有据可查
+            try { probeChannels(pkg); } catch (Throwable tpc) { }
             boolean st = false;
             try { st = stealthOn(); } catch (Throwable t0) {}
             emit(pkg, "stealthOn=" + st);
@@ -659,7 +993,13 @@ public class HookEntry {
                 // 心跳：每 60 秒刷新一次时间戳。设置页据此判断「现在是否还有进程在跑」——
                 // 只写一次的话，时间戳永远停在注入那一刻，模块关了也照样显示已连接。
                 if (!isProbe) beat(aliveFile, procName, pkg);
-            } catch (Throwable ta) {}
+            } catch (Throwable ta) {
+                // 免 root：/sdcard 写不进去（Permission denied）。心跳不能就这么断掉，
+                // 起一条只走 provider 的心跳线程，界面才不会一直显示「没连上」。
+                // isProbe 是上面 try 里的局部变量，这里重算一次（探针进程不报心跳）。
+                String pn = safe(procName);
+                if (!pn.contains(":probe")) beat(null, pn, pkg);
+            }
             emit(pkg, "attached " + safe(procName));
             // 2026-11-29 清理：Marvis 出票桥已撤（本机出票走 tools/uskey 的 4617 服务，不走这里）
             // 优先级：App 专属外部 > App 专属内置 > 全局外部 > 全局内置
@@ -893,6 +1233,60 @@ public class HookEntry {
                                         try { XpBridge.callMethod(wv, "post", new Object[]{ T[0] }); } catch (Throwable te2) { }
                                     }
                                 } catch (Throwable te) { emit(pkg, "js-err " + te); }
+                                return;
+                            }
+                            if (mode.equals("save")) {
+                                try {
+                                    Object r = p.getResult();
+                                    if (r != null) {
+                                        String path = (val != null && val.length() > 0) ? val : (ROOT + "/save.txt");
+                                        java.io.File f = new java.io.File(path);
+                                        if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                                        java.io.FileOutputStream fo = new java.io.FileOutputStream(f, true);
+                                        fo.write((System.currentTimeMillis() + "\t" + String.valueOf(r) + "\n").getBytes("UTF-8"));
+                                        fo.close();
+                                        emit(pkg, "SAVE " + path + " <= " + brief(r, 60, 20));
+                                    }
+                                } catch (Throwable te) { emit(pkg, "save-err " + te); }
+                                return;
+                            }
+                            if (mode.equals("forward")) {
+                                try {
+                                    Object r = p.getResult();
+                                    if (r != null) {
+                                        android.content.Context ctx = null;
+                                        try { ctx = (android.content.Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null); } catch (Throwable t9) { }
+                                        if (ctx != null) {
+                                            String path = (val != null && val.length() > 0) ? val : (ROOT + "/forward.txt");
+                                            android.os.Bundle bx = new android.os.Bundle();
+                                            bx.putString("text", String.valueOf(r));
+                                            android.os.Bundle res = ctx.getContentResolver().call(
+                                                    android.net.Uri.parse("content://io.github.hehe15855.dshxpandh.cfg"),
+                                                    "savefile", path, bx);
+                                            boolean okf = res != null && res.getBoolean("ok", false);
+                                            emit(pkg, "FWD " + (okf ? "ok " : "fail ") + path);
+                                        } else { emit(pkg, "fwd-no-ctx"); }
+                                    }
+                                } catch (Throwable tf) { emit(pkg, "fwd-err " + tf); }
+                                return;
+                            }
+                            if (mode.equals("clip")) {
+                                try {
+                                    Object r = p.getResult();
+                                    if (r != null) {
+                                        android.content.Context ctx = null;
+                                        try { ctx = (android.content.Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null); } catch (Throwable t9) { }
+                                        if (ctx != null) {
+                                            Object cm = ctx.getSystemService("clipboard");
+                                            Class<?> cd = Class.forName("android.content.ClipData");
+                                            String txt = (r instanceof byte[]) ? new String((byte[]) r, "UTF-8") : String.valueOf(r);
+                                            Object clip = cd.getMethod("newPlainText", CharSequence.class, CharSequence.class)
+                                                    .invoke(null, "dsh", txt);
+                                            cm.getClass().getMethod("setPrimaryClip", cd).invoke(cm, clip);
+                                            emit(pkg, "CLIP ok " + brief(r, 40, 10));
+                                        } else { emit(pkg, "clip-no-ctx"); }
+                                    }
+                                } catch (Throwable tc) { emit(pkg, "clip-err " + tc); }
                                 return;
                             }
                             if (mode.equals("return") && ret.length() > 0) {
@@ -2161,6 +2555,12 @@ public class HookEntry {
     }
 
     private static void emit(String pkg, String msg) {
+        // 2026-12-02：调用方一直拿 "cfg" 当包名传（本意是「配置类日志」），
+        // 于是 hookFile 去写 /data/user/0/cfg/files/dshxpandh-hook.log —— 那个目录并不存在，
+        // 静默失败；XposedBridge 那一路又被隐身静默吞掉。合起来就是：
+        // 「兜底到底有没有触发」这类最关键的诊断从来没有落过盘，查了一整天才看出来。
+        // 这里统一改写成当前进程的真实包名，所有老调用点不用动。
+        if ("cfg".equals(pkg)) pkg = CUR_PKG;
         // 2026-11-30：隐身开着时 SILENT 会把日志整个吞掉，而 DEBUG_LOG 要从模块 prefs 读 ——
         // 目标进程是别的 uid，读不到模块私有目录，于是排查时永远看不到 hook 输出。
         // 这里先落一份到**目标 App 自己的**私有目录（一定有写权限），不受静默与预算影响。
@@ -2179,7 +2579,18 @@ public class HookEntry {
         java.io.FileOutputStream fo = null;
         try {
             String p = pkg == null ? "unknown" : pkg.replace(':', '_');
-            java.io.File f = new java.io.File("/data/user/0/" + p + "/files/dshxpandh-hook.log");
+            java.io.File f;
+            if ("/sdcard/DSHxpandh".equals(ROOT)) {
+                // root / LSPosed：私有目录，DSH 侧用 psh 读（老行为，一点不改）
+                f = new java.io.File("/data/user/0/" + p + "/files/dshxpandh-hook.log");
+            } else {
+                // 免 root：私有目录 Shizuku 进不去（0600 + other 无 x），改落到 external files。
+                // 那里 shell 属 ext_data_rw 组，读得到；App 自己写也不需要任何存储权限。
+                String baseDir = EXT_ROOT.length() > 0 ? EXT_ROOT : ROOT;
+                java.io.File dir = new java.io.File(baseDir + "/logs");
+                if (!dir.exists()) dir.mkdirs();
+                f = new java.io.File(dir, p + ".log");
+            }
             // 不靠人记着清：超过一小时没写过就整个删掉，下次写重建。
             // 排查是「几分钟内抓一段」，不是长期驻留；不活跃就不该在别人 App 里留文件。
             long age = System.currentTimeMillis() - f.lastModified();

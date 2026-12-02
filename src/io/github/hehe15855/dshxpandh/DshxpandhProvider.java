@@ -57,6 +57,13 @@ public class DshxpandhProvider extends ContentProvider {
     public static final String XOR_KEY = "xhk.2026.offline";
 
     /** base64 + XOR 还原。防的是「扫 /sdcard 找明文 js 关键词」，不是防逆向。 */
+    /** base64 解回 UTF-8 字符串；解不开返回 null（调用方一律按「没写」处理）。 */
+    static String unb64(String s) {
+        try {
+            return new String(android.util.Base64.decode(s, android.util.Base64.NO_WRAP), "UTF-8");
+        } catch (Throwable t) { return null; }
+    }
+
     static String unx(String s) {
         try {
             byte[] raw = android.util.Base64.decode(s, android.util.Base64.NO_WRAP);
@@ -90,6 +97,20 @@ public class DshxpandhProvider extends ContentProvider {
                     else if (raw instanceof Float) s2 = String.valueOf(((Float) raw).floatValue());
                 } catch (Throwable t2) { }
                 out.putString("v", s2);
+            } else if ("savefile".equals(method)) {
+                // hook 侧转发：把文本写进指定文件（模块自己 uid 有 /sdcard 写权限）
+                String path = arg == null ? "" : arg;
+                String text = extras == null ? "" : extras.getString("text", "");
+                boolean okw = false;
+                try {
+                    java.io.File f = new java.io.File(path);
+                    if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(f, true);
+                    fo.write((System.currentTimeMillis() + "\t" + text + "\n").getBytes("UTF-8"));
+                    fo.close();
+                    okw = true;
+                } catch (Throwable tw) { }
+                out.putBoolean("ok", okw);
             } else if ("has".equals(method)) {
                 out.putBoolean("v", p.contains(arg == null ? "" : arg));
             } else if ("getCmd".equals(method)) {
@@ -137,6 +158,44 @@ public class DshxpandhProvider extends ContentProvider {
                 SharedPreferences.Editor ed = p.edit();
                 ed.putString(k, v);
                 out.putBoolean("ok", ed.commit());
+            } else if ("setKV".equals(method)) {
+                // 通用写入的 base64 版。
+                // 老的 setStr 按第一个 ':' 切 key/value，于是 "scriptOff:xxx" 会被切成 key="scriptOff"，
+                // 真正的键永远写不进去，读的人也就永远读不到 —— 2026-12-02 顺着 dshxpandh_script 的
+                // off/on 不生效才挖出来。base64 里没有 ':'、引号、换行，shell 和 Binder 都不会吃掉它。
+                String a = arg == null ? "" : arg;
+                int c = a.indexOf(':');
+                if (c <= 0) { out.putBoolean("ok", false); return out; }
+                String k = unb64(a.substring(0, c));
+                String v = unb64(a.substring(c + 1));
+                if (k == null || k.length() == 0) { out.putBoolean("ok", false); return out; }
+                SharedPreferences.Editor ed = p.edit();
+                if (v == null || v.length() == 0) ed.remove(k);
+                else ed.putString(k, v);
+                out.putBoolean("ok", ed.commit());
+            } else if ("setScript".equals(method)) {
+                // 脚本导入：arg = base64(名字) + ":" + base64(源码)，源码为空表示删除。
+                // 写完立刻重建 scriptIndex —— 目标进程读远程 prefs 只能按键取，没有索引等于没有脚本。
+                String a = arg == null ? "" : arg;
+                int c = a.indexOf(':');
+                if (c <= 0) { out.putBoolean("ok", false); return out; }
+                String nm = unb64(a.substring(0, c));
+                String code = unb64(a.substring(c + 1));
+                if (nm == null || nm.length() == 0) { out.putBoolean("ok", false); return out; }
+                SharedPreferences.Editor ed = p.edit();
+                if (code == null || code.length() == 0) ed.remove("script:" + nm);
+                else ed.putString("script:" + nm, code);
+                boolean ok1 = ed.commit();
+                StringBuilder sb = new StringBuilder();
+                for (String kk : p.getAll().keySet()) {
+                    if (kk == null || !kk.startsWith("script:")) continue;
+                    String n2 = kk.substring(7);
+                    if (n2.length() == 0) continue;
+                    if (sb.length() > 0) sb.append('|');
+                    sb.append(n2);
+                }
+                p.edit().putString("scriptIndex", sb.toString()).commit();
+                out.putBoolean("ok", ok1);
             } else if ("getScripts".equals(method)) {
                 // 一次 IPC 把启用着的脚本全带走，省得每个脚本调一次
                 Bundle all = new Bundle();
