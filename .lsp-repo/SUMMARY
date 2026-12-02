@@ -1,1 +1,1 @@
-运行时访问别的 App：hook 改值、抓明文、注入网页、解 Cookie
+运行时访问别的 App：hook 改值、抓明文、注入网页、解 Cookie；root（LSPosed）与免 root（NPatch / LSPatch + Shizuku）都能跑

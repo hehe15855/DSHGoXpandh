@@ -9,7 +9,9 @@
 
 <p>
   <b>支持框架</b>：
-  <b><a href="https://github.com/LSPosed/LSPosed">LSPosed</a></b>
+  <b><a href="https://github.com/LSPosed/LSPosed">LSPosed</a></b> ·
+  <b>NPatch</b> ·
+  <b>LSPatch</b>（免 root）
 </p>
 </div>
 
@@ -18,7 +20,7 @@
 ## 项目简介
 
 - 基于 **libxposed API 102** 开发（同时向下兼容经典 Xposed API 环境）
-- 挂在 LSPosed 上，在目标 App **运行时**动手，不用拆包、不用重签
+- 挂在 LSPosed 上，或用 NPatch / LSPatch 打进目标 App，都在**运行时**动手，不用改别人的代码
 - **独立的 LSPosed 模块**：配方与脚本都是纯文本，手写即生效；接入 DSH 后可用对话配置（可选）
 
 ## 功能分类
@@ -49,6 +51,7 @@
 | Android | 8.0（API 24）～ 16（API 36） |
 | LSPosed | API 93+ |
 | Root | KernelSU / Magisk / APatch |
+| 免 root | NPatch（含 Shizuku 版）/ LSPatch + Shizuku 或无线调试；模块 App 可不装 |
 | 架构 | 不限：纯 Java，无 native 库 |
 
 ## 链接
