@@ -38,7 +38,7 @@ public class HookEntry {
     private static final String SELF = "io.github.hehe15855.dshxpandh";
     /** 调试日志开关：从 prefs 的 debugLog 读，隐身开着也能输出日志 */
     private static boolean DEBUG_LOG = false;
-    private static final String VER = "v264";
+    private static final String VER = "v278";
     /**
      * 免 root 的公共落点：目标 App 自己的 external files。
      * 为什么是它：NPatch / LSPatch 把模块塞进目标 APK 后，目标进程没有存储权限，
@@ -986,13 +986,27 @@ public class HookEntry {
                 // 探针进程单独记一个文件：它是每次新起的进程，LSPosed 必须重新决定注不注入，
                 // 所以「这条写得出来」就等于「模块此刻确实还启用着」—— 不需要 root 读配置。
                 boolean isProbe = procName != null && procName.contains(":probe");
-                final File aliveFile = new File(ad, (isProbe ? "probe-" : "alive-") + pkg);
+                // 2026-12-03：WebView 沙箱进程（com.google.android.webview:sandboxed_process0）
+                // 与宿主同 uid，但 LSPosed 传进来的 pkg 是 provider 名。直接拿它当文件名，
+                // 「已注入」里就会多出一条根本不在作用域里的记录，看着像没同步。
+                // 用 uid 反查真实宿主，归回那个 App。
+                String alivePkg = pkg;
+                try {
+                    android.content.Context ctx0 = XpBridge.currentApplication();
+                    if (ctx0 != null) {
+                        String[] ps0 = ctx0.getPackageManager().getPackagesForUid(android.os.Process.myUid());
+                        if (ps0 != null && ps0.length > 0 && ps0[0] != null && ps0[0].length() > 0) {
+                            alivePkg = ps0[0];
+                        }
+                    }
+                } catch (Throwable th0) { }
+                final File aliveFile = new File(ad, (isProbe ? "probe-" : "alive-") + alivePkg);
                 FileOutputStream afo = new FileOutputStream(aliveFile, false);
                 afo.write((System.currentTimeMillis() + "\n" + procName + "\n" + android.os.Process.myPid()).getBytes("UTF-8"));
                 afo.close();
                 // 心跳：每 60 秒刷新一次时间戳。设置页据此判断「现在是否还有进程在跑」——
                 // 只写一次的话，时间戳永远停在注入那一刻，模块关了也照样显示已连接。
-                if (!isProbe) beat(aliveFile, procName, pkg);
+                if (!isProbe) beat(aliveFile, procName, alivePkg);
             } catch (Throwable ta) {
                 // 免 root：/sdcard 写不进去（Permission denied）。心跳不能就这么断掉，
                 // 起一条只走 provider 的心跳线程，界面才不会一直显示「没连上」。

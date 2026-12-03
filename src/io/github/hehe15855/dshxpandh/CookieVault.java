@@ -38,11 +38,15 @@ final class CookieVault {
         if (root == null) return new String[0][];
         // 关键：su 落在本 App 自己的 mount namespace，看不见别的 App 的 /data/data
         //（实测直接 ls 会报 No such file）—— 必须进 init 的 namespace 才扫得到。
-        String inner = "ls -d /data/data/*/app_chrome/Default/Cookies"
-                + " /data/data/*/app_webview/Default/Cookies"
-                + " /data/data/*/app_u4_webview/Default/Cookies"
-                + " /data/data/*/app_chrome/Profile*/Cookies"
-                + " /data/user_de/0/*/app_chrome/Default/Cookies"
+        // 2026-12-03：目录名不能写死。实测 OPPO 浏览器的库在 app_content_shell/，
+        // UC / 夸克有 app_u4_ / app_u46_ / app_u47_ 多个内核目录；原来只扫三种固定模式，
+        // 结果「离线解密」列表里根本看不到真正登录过的那个库，默认又硬选了 Chrome。
+        String inner = "ls -d /data/data/*/app_*webview*/Default/Cookies"
+                + " /data/data/*/app_*webview*/Profile*/Cookies"
+                + " /data/data/*/app_content_shell/Default/Cookies"
+                + " /data/data/*/app_*browser*/Default/Cookies"
+                + " /data/data/*/app_chrome/*/Cookies"
+                + " /data/user_de/0/*/app_*webview*/Default/Cookies"
                 + " 2>/dev/null | sort -u";
         String out = root.exec("nsenter -t 1 -m -- sh -c '" + inner + "'", 15000L);
         if (out == null) return new String[0][];
@@ -66,6 +70,15 @@ final class CookieVault {
     }
 
     /** 已知包名给个中文名，未知的显示包名本身（不猜） */
+    /** 只按包名取显示名（作用域 / 目标列表用）；未知包返回包名本身。 */
+    static String prettyNameOf(String pkg) {
+        if (pkg == null) return "";
+        for (int i = 0; i < BROWSERS.length; i++) {
+            if (BROWSERS[i][0].equals(pkg)) return BROWSERS[i][2];
+        }
+        return pkg;
+    }
+
     private static String prettyName(String pkg, String rel) {
         for (int i = 0; i < BROWSERS.length; i++) {
             if (BROWSERS[i][0].equals(pkg) && BROWSERS[i][1].equals(rel)) return BROWSERS[i][2];
@@ -96,12 +109,32 @@ final class CookieVault {
 
     /** 已知浏览器的 Cookies 位置：包名 / 包内相对路径 / 显示名 */
     static final String[][] BROWSERS = {
+        // 2026-12-03：补各厂商自带浏览器。第二列只是「常见路径」，仅仅用来给已知包配精确名；
+        // 真正的发现靠 discover() 的通配扫描，所以这里路径写 app_webview 也不会漏掉 content_shell。
         { "com.android.chrome",        "app_chrome/Default/Cookies",          "Chrome" },
+        { "com.chrome.canary",         "app_chrome/Default/Cookies",          "Chrome Canary" },
+        { "org.chromium.chrome",       "app_chrome/Default/Cookies",          "Chromium" },
+        { "com.sec.android.app.sbrowser", "app_sbrowser/Default/Cookies",      "三星浏览器" },
+        { "com.huawei.browser",        "app_webview/Default/Cookies",         "华为浏览器" },
+        { "com.hihonor.browser",       "app_webview/Default/Cookies",         "荣耀浏览器" },
+        { "com.miui.browser",          "app_webview/Default/Cookies",         "小米浏览器" },
+        { "com.vivo.browser",          "app_webview/Default/Cookies",         "vivo 浏览器" },
+        { "com.oppo.browser",          "app_webview/Default/Cookies",         "OPPO 浏览器(旧)" },
+        { "com.transsion.phoenix",     "app_webview/Default/Cookies",         "Phoenix" },
+        { "com.brave.browser",         "app_chrome/Default/Cookies",          "Brave" },
+        { "com.opera.browser",         "app_webview/Default/Cookies",         "Opera" },
+        { "com.opera.mini.native",     "app_webview/Default/Cookies",         "Opera Mini" },
+        { "org.mozilla.firefox",       "app_webview/Default/Cookies",         "Firefox" },
+        { "mark.via",                  "app_webview/Default/Cookies",         "Via" },
+        { "com.qihoo.browser",         "app_webview/Default/Cookies",         "360 浏览器" },
+        { "com.browser2345",           "app_webview/Default/Cookies",         "2345 浏览器" },
+        { "com.baidu.searchbox",       "app_webview/Default/Cookies",         "百度 App" },
         { "com.chrome.beta",           "app_chrome/Default/Cookies",          "Chrome Beta" },
         { "com.chrome.dev",            "app_chrome/Default/Cookies",          "Chrome Dev" },
         { "com.microsoft.emmx",        "app_chrome/Default/Cookies",          "Edge" },
         { "com.quark.browser",         "app_u4_webview/Default/Cookies",      "夸克" },
         { "com.UCMobile",              "app_u4_webview/Default/Cookies",      "UC" },
+        { "com.heytap.browser",        "app_content_shell/Default/Cookies",   "OPPO 浏览器" },
         { "com.heytap.browser",        "app_webview/Default/Cookies",         "OPPO 浏览器" },
         { "com.tencent.mtt",           "app_webview/Default/Cookies",         "QQ 浏览器" },
         { "com.android.browser",       "app_webview/Default/Cookies",         "系统浏览器" }

@@ -252,13 +252,26 @@ public class SettingsActivity extends Activity {
      * 别设太短：Android 会把后台 App 冻结，被冻住的进程线程停了、心跳也跟着停，
      * 3 分钟窗宽时「刚还在跑」的证据会被判成「没有证据」，界面只剩一个问号。
      */
-    static final long ALIVE_FRESH_MS = 15 * 60_000L;
+    // 2026-12-03：原来 15 分钟。心跳 60 秒一次，进程被杀后旧心跳还能撑 15 分钟，
+    // 界面上「进程正在运行」会一直亮到那个窗口过期 —— 实测 11:23:57 的心跳在 11:38 还判活。
+    // 现在 3 分钟（三次没刷就判死），并且有 root 时改用 ps 真值（见 isRunning）。
+    static final long ALIVE_FRESH_MS = 3 * 60_000L;
 
     /**
      * 读 HookEntry 留下的 alive-<pkg>，只认最近有心跳的。
      * 文件里第一行是毫秒时间戳，第二行是进程名，第三行是 pid。
      * 以前只看文件名，所以模块关掉、进程被杀之后，旧文件还让人以为「已连接」。
      */
+    /** WebView 提供者进程不是用户选择的目标，读到也要跳过（旧版会把它写成独立 alive 文件）。 */
+    static boolean isWebviewProvider(String p) {
+        if (p == null || p.length() == 0) return false;
+        return p.equals("com.google.android.webview")
+                || p.equals("com.android.webview")
+                || p.equals("com.google.android.webview.beta")
+                || p.equals("com.google.android.webview.dev")
+                || p.equals("com.google.android.webview.canary");
+    }
+
     String aliveList() {
         java.util.List<String> out = new java.util.ArrayList<String>();
         long now = System.currentTimeMillis();
@@ -270,6 +283,7 @@ public class SettingsActivity extends Activity {
                 if (!n.startsWith("alive-")) continue;
                 String p = n.substring(6);
                 if (p.equals(getPackageName())) continue;  // 模块自己不算目标进程
+                if (isWebviewProvider(p)) continue;        // 历史残留的 WebView 进程记录，不算目标
                 long ts = 0;
                 try {
                     java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
@@ -1176,6 +1190,51 @@ public class SettingsActivity extends Activity {
 
     /** 上次读到的作用域，给 Root 页复用 */
     private volatile String lastScopes = null;
+    /** 状态卡自愈：作用域还没读到时就自己补读一次（不硬编码任何包名，谁来都按 LSPosed 现况显示） */
+    private volatile boolean injScopeTried = false;
+    /** 有 root 时用 ps 拿到的真实进程名集合：判断「在不在跑」的硬证据 */
+    private volatile java.util.Set<String> livePkgs = null;
+    private volatile long livePkgsAt = 0L;
+
+    /** 后台查一次真实进程表（有 root 才做，5 秒节流）。 */
+    void refreshLivePkgs() {
+        if (!rootVerified) return;
+        if (System.currentTimeMillis() - livePkgsAt < 5000L) return;
+        livePkgsAt = System.currentTimeMillis();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String out = runRoot("ps -A -o NAME 2>/dev/null", 5000L);
+                    if (out == null || out.length() == 0) return;
+                    java.util.Set<String> s = new java.util.HashSet<String>();
+                    for (String ln : out.split("\n")) {
+                        String t = ln.trim();
+                        if (t.length() > 0 && !t.equals("NAME")) s.add(t);
+                    }
+                    if (!s.isEmpty()) livePkgs = s;
+                } catch (Throwable t) { }
+            }
+        }, "live-procs").start();
+    }
+
+    /**
+     * 这个包此刻是不是真的在跑。
+     * 优先 ps 真值（能看见 :sandboxed_process0 这类子进程）；没有 root 才退回心跳文件。
+     */
+    boolean isRunning(String pkg, String aliveJoined) {
+        java.util.Set<String> lp = livePkgs;
+        if (lp != null && !lp.isEmpty()) {
+            for (String n : lp) {
+                if (n.equals(pkg) || n.startsWith(pkg + ":")) return true;
+            }
+            return false;
+        }
+        if (aliveJoined == null) return false;
+        for (String a : aliveJoined.split("、")) {
+            if (a.trim().equals(pkg)) return true;
+        }
+        return false;
+    }
 
     /** 记住非空的作用域 —— 重装 APK 后 LSPosed 会把它清空，靠这个恢复 */
     void rememberScopes(String sc) {
@@ -1195,18 +1254,27 @@ public class SettingsActivity extends Activity {
         String now = rootScopes();
         String last = rememberedScopes();
         if (now.length() > 0) {
-            // 手里有活先记下来，但记的是「现在 ∪ 记忆」的并集，不是拿现在覆盖记忆。
-            // 以前是直接覆盖 —— 你在 LSPosed 里新勾的 App 只要没被模块读到过一次，
-            // 碰上重装把作用域清空，就再也回不来了（Marvis 就是这么丢的）。
-            java.util.LinkedHashSet<String> all = new java.util.LinkedHashSet<String>();
-            for (String s : last.split(",")) { String q = s.trim(); if (q.length() > 0) all.add(q); }
-            for (String s : now.split(",")) { String q = s.trim(); if (q.length() > 0) all.add(q); }
-            StringBuilder sb = new StringBuilder();
-            for (String s : all) { if (sb.length() > 0) sb.append(", "); sb.append(s); }
-            rememberScopes(sb.toString());
+            // 2026-12-03：这里以前写「现在 ∪ 记忆」的并集，后果是：用户在 LSPosed 里
+            // 删掉的包会一直留在记忆里，下次重装又被自动恢复回来（marvis 就这么赖着不走，
+            // 界面显示的也是这份含旧值的记忆，看起来就像「只勾了 4 个却显示 5 个」）。
+            // 并集本来是为了防「新勾的还没被读到一次就重装清空」——可那种情况 now 必然是空的，
+            // 走下面的恢复分支就够了。所以这里改成以现读值为准：用户删掉的，记忆也跟着删。
+            rememberScopes(now);
             return now;
         }
         if (last.length() == 0) return now;
+        // 2026-12-03：只在一个「真丢了」的前提下才恢复。
+        // 模块还登记在 LSPosed 的 modules 表里、作用域却是空的 —— 那是用户在 LSPosed 里
+        // 主动取消的勾选，必须照用户的来；以前无条件补回去，等于把用户删掉的又塞回来。
+        if (rootModuleRegistered()) {
+            // 显式清掉记忆：rememberScopes 对空串是 no-op（空串视为「读失败，别覆盖」），
+            // 所以这里要直接删键，否则旧值会一直留在 prefs 里被界面读出来。
+            try {
+                getSharedPreferences(DshxpandhProvider.PREFS, 0).edit().remove("lastScopes").apply();
+            } catch (Throwable t) { }
+            writeLog("scope", "LSPosed 作用域为空且模块仍登记，按用户勾选为准，不恢复");
+            return now;
+        }
         int fixed = 0;
         for (String raw : last.split(",")) {
             String q = raw.trim();
@@ -1488,11 +1556,20 @@ public class SettingsActivity extends Activity {
         // 已注入的进程 App：谁真的被 hook 了，直接摆在这一卡里，
         // 不用回头去状态条那行长字里找
         TextView injHead = new TextView(this);
-        injHead.setText("已注入的进程 App");
+        injHead.setText("已注入的进程 App（按 LSPosed 作用域列出，● 在运行）");
         injHead.setTextSize(12);
         injHead.setTextColor(SUB);
         injHead.setPadding(0, dp(14), 0, dp(4));
         c1.addView(injHead);
+        // 判定规则直接写在界面上：别让人猜「正在运行」是怎么算出来的
+        TextView injNote = new TextView(this);
+        injNote.setTextSize(10);
+        injNote.setTextColor(SUB);
+        injNote.setLineSpacing(dp(1), 1f);
+        injNote.setText("怎么判定：有 Root 时直接查进程表（每 8 秒刷新一次，进程一退就变「进程未运行」）；"
+                + "没有 Root 时退回进程心跳 —— 目标 App 里每 60 秒写一次，"
+                + "3 分钟内写过就算在运行（也就是最多可能晚 3 分钟才发现它已经退出）。");
+        c1.addView(injNote);
         injList = new TextView(this);
         injList.setTextSize(12);
         injList.setTextColor(TXT);
@@ -2104,6 +2181,8 @@ public class SettingsActivity extends Activity {
     private EditText ckHost;
     private LinearLayout ckOut;
     private TextView ckTarget;
+    /** 「离线解密」里那排「作用域中的浏览器」，点一下切目标 */
+    private LinearLayout ckScopeBox;
     private CookieVault.Result ckLast;
     /** 列表里显示明文还是脱敏 */
     private boolean ckPlain = false;
@@ -2112,11 +2191,68 @@ public class SettingsActivity extends Activity {
     /** 当前可选的库列表：默认内置几个，扫描后换成扫到的全部 */
     private String[][] ckList = CookieVault.BROWSERS;
 
+    /** 系统当前默认浏览器（能处理 http:// 的那个）。「离线解密」默认先选它。 */
+    String defaultBrowserPkg() {
+        try {
+            android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW,
+                    android.net.Uri.parse("http://example.com/"));
+            i.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
+            android.content.pm.ResolveInfo ri = getPackageManager()
+                    .resolveActivity(i, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null) {
+                return ri.activityInfo.packageName;
+            }
+        } catch (Throwable t) { }
+        return "";
+    }
+
+    /**
+     * 「离线解密」的目标候选：直接列出 LSPosed 作用域里的浏览器，与上面的「作用域」卡片同源。
+     * 有库的可点；没扫到库的标灰（那个浏览器没跑过、或者压根没有 Cookie 库）。
+     */
+    void refreshCkScopeRow() {
+        if (ckScopeBox == null) return;
+        ckScopeBox.removeAllViews();
+        String sc = lastScopes;
+        if (sc == null || sc.trim().length() == 0) sc = rememberedScopes();
+        if (sc == null || sc.trim().length() == 0) return;
+
+        String cur = (ckList != null && ckPick >= 0 && ckPick < ckList.length) ? ckList[ckPick][0] : null;
+        for (String raw : sc.split(",")) {
+            final String pkg = raw.trim();
+            if (pkg.length() == 0) continue;
+            int idx = -1;
+            if (ckList != null) {
+                for (int i = 0; i < ckList.length; i++) {
+                    if (ckList[i][0].equals(pkg)) { idx = i; break; }
+                }
+            }
+            boolean sel = cur != null && cur.equals(pkg);
+            TextView t = new TextView(this);
+            t.setText((sel ? "● " : "○ ") + CookieVault.prettyNameOf(pkg)
+                    + (idx < 0 ? "（没扫到库）" : ""));
+            t.setTextSize(12);
+            t.setTextColor(sel ? ACC : (idx < 0 ? SUB : TXT));
+            t.setPadding(dp(2), dp(6), dp(2), dp(6));
+            final int fi = idx;
+            t.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (fi < 0) { toast(pkg + " 没有可读的 Cookie 库，先打开它一次再扫"); return; }
+                    ckPick = fi;
+                    if (ckTarget != null) ckTarget.setText("目标：" + ckTargetLabel());
+                    refreshCkScopeRow();
+                }
+            });
+            ckScopeBox.addView(t);
+        }
+    }
+
     String ckTargetLabel() {
         if (ckList == null || ckList.length == 0) return "（还没扫到库）";
         if (ckPick < 0 || ckPick >= ckList.length) ckPick = 0;
         String[] b = ckList[ckPick];
-        return b[2].equals(b[0]) ? b[0] : (b[2] + " · " + b[0]);
+        // 已知浏览器只显示名字；未知包 prettyName 返回的就是包名，所以这里直接给 b[2]。
+        return b[2];
     }
 
     void buildCookiePage(LinearLayout root) {
@@ -2131,6 +2267,14 @@ public class SettingsActivity extends Activity {
         ckTarget = body("目标：" + ckTargetLabel());
         c1.addView(ckTarget);
 
+        // 作用域里勾了哪些浏览器，这里就列哪些 —— 跟上面「作用域」卡片同一份数据。
+        // 点一下直接切过去（以前只能在 127 个库里靠「换一个库」一个个翻）。
+        ckScopeBox = new LinearLayout(this);
+        ckScopeBox.setOrientation(LinearLayout.VERTICAL);
+        ckScopeBox.setPadding(0, dp(2), 0, dp(2));
+        c1.addView(ckScopeBox);
+        try { refreshCkScopeRow(); } catch (Throwable t) { }
+
         Button bScan = ghost(c1, "扫描本机所有浏览器库");
         bScan.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { runCookieScan(); }
@@ -2142,6 +2286,7 @@ public class SettingsActivity extends Activity {
                 if (ckList == null || ckList.length == 0) { toast("先扫一次"); return; }
                 ckPick = (ckPick + 1) % ckList.length;
                 if (ckTarget != null) ckTarget.setText("目标：" + ckTargetLabel());
+                refreshCkScopeRow();
             }
         });
 
@@ -2203,12 +2348,27 @@ public class SettingsActivity extends Activity {
                             return;
                         }
                         ckList = hit;
-                        ckPick = 0;
-                        // 扫到一堆库里默认挑 Chrome：那是绝大多数人要抓的那个
+                        // 2026-12-03：默认目标要跟「你在 LSPosed 里勾的作用域」一致 ——
+                        // 勾了哪个浏览器就优先选哪个；作用域里没有浏览器才退回 Chrome，
+                        // 再没有就第一个。以前无条件选 Chrome，而这台机器上真正登录过的
+                        // 往往是 OPPO 浏览器，于是默认目标永远解出空结果。
+                        String sc = lastScopes;
+                        if (sc == null || sc.length() == 0) sc = rootScopes();
+                        // 2026-12-03：优先级 —— ①系统默认浏览器（能开 http 的那个，用户天天在用的）
+                        // ②作用域里第一个 ③Chrome ④第一个。原来只按「作用域里第一个」，
+                        // 而 scope 表按包名排序，com.UCMobile 永远排最前，于是永远默认 UC。
+                        String defBrowser = defaultBrowserPkg();
+                        int defIdx = -1, scopeFirst = -1, chromeIdx = -1;
                         for (int i = 0; i < hit.length; i++) {
-                            if ("com.android.chrome".equals(hit[i][0])) { ckPick = i; break; }
+                            String pk = hit[i][0];
+                            if (chromeIdx < 0 && "com.android.chrome".equals(pk)) chromeIdx = i;
+                            if (defIdx < 0 && defBrowser.length() > 0 && defBrowser.equals(pk)) defIdx = i;
+                            if (scopeFirst < 0 && sc.length() > 0 && sc.contains(pk)) scopeFirst = i;
                         }
+                        ckPick = defIdx >= 0 ? defIdx
+                                : (scopeFirst >= 0 ? scopeFirst : (chromeIdx >= 0 ? chromeIdx : 0));
                         if (ckTarget != null) ckTarget.setText("目标：" + ckTargetLabel());
+                        try { refreshCkScopeRow(); } catch (Throwable t) { }
                         ckOut.addView(body("扫到 " + hit.length + " 个库。点「换一个库」切换，或直接解密当前这个："));
                         for (int i = 0; i < hit.length && i < 20; i++) {
                             String nm = hit[i][2].equals(hit[i][0]) ? hit[i][0] : (hit[i][2] + "   " + hit[i][0]);
@@ -2226,9 +2386,37 @@ public class SettingsActivity extends Activity {
         LinearLayout c = card(root, "作用域", "模块要 hook 谁，就得在这里有谁", 1);
         final TextView tv = body("当前：读取中…");
         c.addView(tv);
-        Button add = primary(c, "把已装的浏览器加进来");
+        Button add = primary(c, "按 LSPosed 勾选补齐登记");
         add.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { ckAddBrowsers(tv); }
+        });
+
+        // 2026-12-03：手动加一个作用域。以前空态提示写着「下面加一个包名进去」，
+        // 但下面根本没有入口 —— 复用已有的 AppPickerDialog，从已装 App 里点选。
+        Button pick = ghost(c, "从已装 App 里加一个");
+        pick.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    new AppPickerDialog(SettingsActivity.this, new AppPickerDialog.OnPick() {
+                        @Override public void onPick(final String pkg, String label) {
+                            new Thread(new Runnable() {
+                                @Override public void run() {
+                                    final boolean ok = rootEditScope(pkg, true);
+                                    runOnUiThread(new Runnable() {
+                                        @Override public void run() {
+                                            toast(ok ? ("已加进作用域：" + pkg + "，重启它才生效")
+                                                     : "写入失败：检查 Root 授权");
+                                            if (ok) { lastScopeRendered = null; ckRefreshScope(tv); }
+                                        }
+                                    });
+                                }
+                            }, "scope-pick").start();
+                        }
+                    }).show();
+                } catch (Throwable t) {
+                    toast("打不开应用列表：" + t.getClass().getSimpleName());
+                }
+            }
         });
         Button rf = ghost(c, "刷新");
         rf.setOnClickListener(new View.OnClickListener() {
@@ -2236,6 +2424,7 @@ public class SettingsActivity extends Activity {
         });
         c.addView(body("写的是 LSPosed 的配置库：modules（apk 路径）、modules_state（启用位）、scope（目标）三张表一起补，缺一张都不生效。改完要重启目标 App。"));
         markRootOnly(add);
+        markRootOnly(pick);
         markRootOnly(rf);
         ckRefreshScope(tv);
     }
@@ -2272,6 +2461,24 @@ public class SettingsActivity extends Activity {
         }, "dshxpandh-inj-pick").start();
     }
 
+    /**
+     * 「可注入的 App」上面那句统计。**必须随开关实时重算** ——
+     * 以前只在列表渲染时算一次，拨完开关「已关 N 个」不动，看着像没生效。
+     */
+    void refreshInjHint(TextView hint, java.util.List<String> pkgs) {
+        if (hint == null) return;
+        if (pkgs == null || pkgs.isEmpty()) {
+            hint.setText("作用域是空的。先去「密钥」页把浏览器加进来，或者到 LSPosed 里给本模块勾选目标 App。");
+            return;
+        }
+        int offN = 0;
+        for (String p : pkgs) if (injOff(p)) offN++;
+        hint.setText("作用域里 " + pkgs.size() + " 个，已关 " + offN
+                + " 个。关掉的那个 App 不再注入任何东西，改完要重启它才生效。"
+                + "\n这个开关是模块级的（方案 A）：关掉后 LSPosed 里仍保持勾选，属正常——"
+                + "它只让模块跳过这个 App，不改框架的配置库。");
+    }
+
     void renderInjectable(LinearLayout box, TextView hint, String scopes) {
         box.removeAllViews();
         java.util.List<String> pkgs = new java.util.ArrayList<String>();
@@ -2285,10 +2492,7 @@ public class SettingsActivity extends Activity {
             hint.setText("作用域是空的。先去「密钥」页把浏览器加进来，或者到 LSPosed 里给本模块勾选目标 App。");
             return;
         }
-        int offN = 0;
-        for (String p : pkgs) if (injOff(p)) offN++;
-        hint.setText("作用域里 " + pkgs.size() + " 个，已关 " + offN
-                + " 个。关掉的那个 App 不再注入任何东西，改完要重启它才生效。");
+        refreshInjHint(hint, pkgs);
         for (final String pkg : pkgs) {
             LinearLayout r = row(box);
             LinearLayout col = new LinearLayout(this);
@@ -2309,6 +2513,7 @@ public class SettingsActivity extends Activity {
             s.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                 public void onCheckedChanged(CompoundButton v, boolean checked) {
                     setInjOff(pkg, !checked);
+                    refreshInjHint(hint, pkgs);   // 统计跟着开关立刻变
                     final String label = appLabel(pkg);
                     // 开关只在目标进程启动那一刻读一次，所以拨完必须让它重来一遍。
                     // 有 root 就直接停掉它，别让人再手动去点——这就是「选完就生效」。
@@ -2359,13 +2564,26 @@ public class SettingsActivity extends Activity {
     }
 
     void ckAddBrowsers(final TextView tv) {
-        if (tv != null) tv.setText("正在写入 LSPosed 配置…");
+        // 2026-12-03：改成「只按 LSPosed 里已经勾选的补登记」，不再遍历候选表写新包。
+        // 以前是把表里所有已安装的浏览器都塞进作用域 —— 等于绕过用户在 LSPosed 里的勾选，
+        // 用户没选的包也被加了进来。现在以现读作用域为唯一输入，一个都不多写。
+        if (tv != null) tv.setText("正在按 LSPosed 勾选补齐登记…");
         new Thread(new Runnable() {
             @Override public void run() {
                 final java.util.List<String> added = new java.util.ArrayList<String>();
-                for (int i = 0; i < CookieVault.BROWSERS.length; i++) {
-                    String pkg = CookieVault.BROWSERS[i][0];
-                    if (!isInstalled(pkg)) continue;
+                String live = rootScopes();
+                if (live.length() == 0) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (tv != null) tv.setText("作用域是空的 —— 先去 LSPosed 里勾一个浏览器");
+                            toast("LSPosed 里一个都没勾，没东西可补");
+                        }
+                    });
+                    return;
+                }
+                for (String raw : live.split(",")) {
+                    String pkg = raw.trim();
+                    if (pkg.length() == 0) continue;
                     if (rootEditScope(pkg, true)) added.add(pkg);
                 }
                 final String now = rootScopes();
@@ -2377,8 +2595,9 @@ public class SettingsActivity extends Activity {
                                     : "当前：" + now);
                         }
                         toast(added.size() == 0
-                                ? "没写成：没有 Root 或目标浏览器都没装"
-                                : ("已写入 " + added.size() + " 个，重启那些 App 才生效"));
+                                ? "没有要补的（modules / modules_state / scope 三张表已经齐了）"
+                                : ("已按勾选补齐 " + added.size() + " 个的登记，重启那些 App 才生效"));
+                        try { refreshCkScopeRow(); } catch (Throwable t) { }
                     }
                 });
             }
@@ -4726,6 +4945,39 @@ public class SettingsActivity extends Activity {
     }
 
     /**
+     * 本模块是否还登记在 LSPosed 的 modules 表里。
+     * 用来区分两种「作用域为空」：
+     *   · 还登记着 → 是用户在 LSPosed 里主动取消的勾选，必须尊重，绝不自动加回来；
+     *   · 没登记了 → 重装/换 APK 让 LSPosed 把模块整个丢了，这时才允许按记忆恢复。
+     */
+    boolean rootModuleRegistered() {
+        File dir = getFilesDir();
+        try { dir.mkdirs(); } catch (Throwable t) { }
+        String dst = new File(dir, "lspd_reg.db").getAbsolutePath();
+        String uid = String.valueOf(android.os.Process.myUid());
+        String pull = runRoot("rm -f " + dst + "; cp /data/adb/lspd/config/modules_config.db " + dst
+                + " && chown " + uid + ":" + uid + " " + dst + " && chmod 600 " + dst + " && echo OK", 6000L);
+        if (pull == null || !pull.contains("OK")) return false;
+        boolean found = false;
+        android.database.sqlite.SQLiteDatabase db = null;
+        android.database.Cursor c = null;
+        try {
+            db = android.database.sqlite.SQLiteDatabase.openDatabase(dst, null,
+                    android.database.sqlite.SQLiteDatabase.OPEN_READONLY);
+            c = db.rawQuery("select count(*) from modules where module_pkg_name=?",
+                    new String[] { getPackageName() });
+            if (c.moveToFirst()) found = c.getInt(0) > 0;
+        } catch (Throwable t) {
+            found = false;
+        } finally {
+            try { if (c != null) c.close(); } catch (Throwable t) { }
+            try { if (db != null) db.close(); } catch (Throwable t) { }
+            try { new File(dst).delete(); } catch (Throwable t) { }
+        }
+        return found;
+    }
+
+    /**
      * 用 root 改作用域：把某个包加进 / 移出本模块的作用域。
      * 以前要开 LSPosed 管理器点半天，现在在这直接改配置库。
      */
@@ -5007,6 +5259,7 @@ public class SettingsActivity extends Activity {
             try {
                 // 每 12 次（约 60 秒）重新探一次：模块被关掉后，这里会自己翻成未连接
                 if (probeTick++ % 12 == 0) runProbe();
+                refreshLivePkgs();   // 8 秒一次查真实进程，别让死进程靠旧心跳续命
                 updateBanner();
             } catch (Throwable t) {}
             try { getWindow().getDecorView().postDelayed(this, 8000L); } catch (Throwable t) {}
@@ -5124,14 +5377,47 @@ public class SettingsActivity extends Activity {
            .append(" · 隐身 ").append(stealthOn() ? "开" : "关")
            .append(" · 存储 ").append(hasAllFiles() ? "有" : "未授予");
         bannerBody.setText(sb2.toString());
-        // 注入通道卡里那行：有就一行一个列出来，没有就直说没有
+        // 2026-12-03：这张列表按 **LSPosed 作用域** 列（勾谁列谁），
+        // 心跳只用来标「此刻是不是在跑」—— 以前整张表只有心跳，没开进程就空着，
+        // 看着像作用域没生效。
         if (injList != null) {
+            String sc2 = lastScopes;
             String al = aliveList();
-            if (al.length() == 0) {
-                injList.setText("现在没有 App 被注入。打开作用域里的 App，它的包名会出现在这里。");
+            java.util.List<String> pk = new java.util.ArrayList<String>();
+            if (sc2 != null) {
+                for (String s : sc2.split(",")) {
+                    String p = s.trim();
+                    if (p.length() > 0) pk.add(p);
+                }
+            }
+            if (pk.isEmpty()) {
+                injList.setText(sc2 == null
+                        ? "正在读取 LSPosed 作用域…"
+                        : "作用域是空的。去 LSPosed 里勾选目标 App，这里就会列出来。");
                 injList.setTextColor(SUB);
+                // 还没读到就自愈一次：任何被 LSPosed 勾选的 App 都会因此出现在上面这张表里
+                if (sc2 == null && !injScopeTried) {
+                    injScopeTried = true;
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                String s = rootScopes();
+                                if (s != null && s.length() > 0) lastScopes = s;
+                            } catch (Throwable t) { }
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() { try { updateBanner(); } catch (Throwable t) { } }
+                            });
+                        }
+                    }, "inj-scope-init").start();
+                }
             } else {
-                injList.setText(al.replace("、", "\n"));
+                StringBuilder sbx = new StringBuilder();
+                for (String p : pk) {
+                    boolean run = isRunning(p, al);
+                    sbx.append(run ? "● " : "○ ").append(p)
+                       .append(run ? "   进程正在运行" : "   进程未运行").append("\n");
+                }
+                injList.setText(sbx.toString().trim());
                 injList.setTextColor(TXT);
             }
         }
@@ -5176,6 +5462,8 @@ public class SettingsActivity extends Activity {
                         }
                         lastScopeRendered = null;
                         refreshRootPage();
+                        // 从 LSPosed 改完勾选切回来时，「密钥」页的目标列表也要跟着变（同一份作用域数据）
+                        try { refreshCkScopeRow(); } catch (Throwable t) { }
                     }
                 });
             }
