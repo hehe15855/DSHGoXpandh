@@ -356,6 +356,25 @@ function textOut() { return { schema: { type: 'string' }, render: function (a, v
 
 export function apply(ctx) {
   markHit('apply-start')   // 一进来就留痕：只要插件被加载，这个文件就会出现
+
+  // 起 webview dump 接收端（幂等）：引擎一启动就跑，比外部 watchdog 活得久。
+  // 这样在目标 App 里打开脚本时端口已经在了，不用先手动起。
+  // 和 local-magpie 的 ensureGateway 同一个道理：容器里的进程活不过引擎重启，
+  // 只有挂在插件里才跟得上引擎的启动时机。
+  try {
+    // 路径用 HOME 拼，别写死开发机路径：分发出去在别人机器上也会退化成「找不到就跳过」
+    const DUMP_SH = [process.env.HOME || '/root', 'workspace', 'scripts', 'dump-port.sh'].join('/')
+    if (fs.existsSync(DUMP_SH)) {
+      execFile(DUMP_SH, ['ensure'], { timeout: 5000 }, function (err) {
+        if (err) {
+          try { console.warn('[local-dshxpandh] dump 端口没起来: ' + err.message) } catch (e) {}
+        }
+      })
+    }
+  } catch (e) {
+    try { console.warn('[local-dshxpandh] dump 端口拉起失败: ' + (e && e.message)) } catch (e2) {}
+  }
+
   const disposers = []
   function safeRegister(def) {
     try {

@@ -1,5 +1,12 @@
 # 更新日志
 
+## v13.4.0 (284)（2026-12-14）
+
+### 内置 DSH 插件跟到最新版
+
+- 引擎一起动就把 webview dump 接收端拉起来（`scripts/dump-port.sh ensure`），打开目标 App 的脚本页时端口已经在了，不用先手动起；容器里的进程活不过引擎重启，挂进插件才跟得上启动时机。
+- 对上 DSH 0.3.0 的接口逐个核对：`ctx.tools.register(def)` 仍是单参数，`systemPrompt.section({name, order, text})` 三个字段都在，`ctx.effect` 未变。插件侧的 `engines.dsh` 上界同步放宽，不再锁死 0.2.x。
+
 ## v13.4.0 (278)（2026-12-03）
 
 ### 把「进程是否在运行」的判定规则写进界面

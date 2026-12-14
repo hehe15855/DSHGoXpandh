@@ -38,7 +38,7 @@ public class HookEntry {
     private static final String SELF = "io.github.hehe15855.dshxpandh";
     /** 调试日志开关：从 prefs 的 debugLog 读，隐身开着也能输出日志 */
     private static boolean DEBUG_LOG = false;
-    private static final String VER = "v278";
+    private static final String VER = "v284";
     /**
      * 免 root 的公共落点：目标 App 自己的 external files。
      * 为什么是它：NPatch / LSPatch 把模块塞进目标 APK 后，目标进程没有存储权限，

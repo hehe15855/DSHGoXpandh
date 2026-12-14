@@ -114,6 +114,14 @@ public class SettingsActivity extends Activity {
         applyTheme();
         paintWindow();
         ensureStealthDefault();
+        // 模块启动也清一次（2026-12-05）：以前只有「切隐身开关 / 进程退出 / 特定流程」三个时机，
+        // 启动时盘上留的旧痕就一直躺着。放在这里是因为它先于所有 return（公告页、权限引导页），
+        // 不管界面停在哪一页都会跑到。分级在 scrubSharedCmds 内部处理：
+        //   有 root  -> 全清（共享命令文件也清，命令早已改走私有目录）
+        //   没 root  -> 只清文档 / scripts / abilities，c-*.bin 与 cmd-*.json 必须留下，
+        //               那是免 root 下唯一的命令通道，清了就断下发。
+        // scrubIfStealth 自己开线程（跑 su 确认 root 会卡界面），这里不会阻塞启动。
+        scrubIfStealth("boot");
         if (!agreed()) { showNotice(true); return; }
         if (alwaysNotice()) { showNotice(false); return; }
         // 公告之后：存储或应用列表任一没给就先引导一次；用户可以选择「受限进入」，之后不再打扰
@@ -1986,7 +1994,9 @@ public class SettingsActivity extends Activity {
         scriptBox = new LinearLayout(this);
         scriptBox.setOrientation(LinearLayout.VERTICAL);
         cSc.addView(scriptBox);
-        cSc.addView(body("脚本只能从这里「加入脚本」导入。往 " + CTRL + "/scripts/ 丢 .js 不会出现在这里，也不会注入。（免 root 例外：目标 App 的 external files 里那份 scripts/ 会生效，Shizuku 只能写那里）"));
+        cSc.addView(body("「内置」= 随 APK 打包、跟着版本走，停用后可在「恢复被移除的内置脚本」里找回来；没这个标的才是你自己导入的。"));
+        cSc.addView(body("内建的 webview-dump.js：把当前页面导出给本机 127.0.0.1:8971（配合 scripts/webview-dump.py 转 markdown），抓完右下角会弹提示。"));
+        cSc.addView(body("导入只能点「加入脚本」。往 " + CTRL + "/scripts/ 丢 .js 不会出现在列表里，也不会注入。（免 root 例外：目标 App 的 external files 里那份 scripts/ 会生效，Shizuku 只能写那里）"));
 
         LinearLayout cS = card(pr[4], "隐身", "反 Java 层探测");
         LinearLayout rS = row(cS);
@@ -2012,6 +2022,7 @@ public class SettingsActivity extends Activity {
         cS.addView(body("· 调试器 —— isDebuggerConnected / isNativeDebuggerConnected 恒 false"));
         cS.addView(body("· 身份痕迹 —— 安装来源装作应用商店、签名比对说不匹配、调用来源不暴露"));
         cS.addView(body("· native 库 —— loadLibrary 加载 frida/xposed 类库时抛 dlopen 失败"));
+        cS.addView(body("· 盘上痕迹 —— 隐身开着时，切开关 / 模块启动 / 进程退出 各清一次控制目录：有 root 全清（脚本盘上副本、心跳标记、导出副本、旧备份），免 root 只清说明文档，命令通道一律不动。"));
         cS.addView(body("挡不住：native 直接读 /proc/self/maps、内核级检测、模块 APK 自身结构。"));
         cS.addView(body("子进程只装隐身、不装业务 hook —— 检测器常在 :push / :sandbox 里跑，那里同样隐蔽。"));
 
@@ -3897,6 +3908,24 @@ public class SettingsActivity extends Activity {
         } catch (Throwable t) { }
     }
 
+    /**
+     * 清理控制目录的盘上痕迹。边界按权限分两档，2026-12-05 定死：
+     *
+     *   ── 有 root ────────────────────────────────────────────
+     *   清：c-*.bin / cmd-*.json（命令已改走私有目录）
+     *       *.md、dshxpandh-clean.sh（说明文档只在 APK assets 维护）
+     *       scripts/、abilities/、dsh-plugin/（主副本在 prefs 或可重新释放）
+     *       alive-*、probe-*（心跳标记，60s 内会重写）
+     *       capabilities.json（界面从 assets 读，盘上这份是导出副本）
+     *       apply-hit、prefs.bak-*、*.bak（代码不引用，历史残留）
+     *       /sdcard/Download/DSHxpandh（旧版目录）
+     *   留：config.json（全局配置兜底）、.spec-manifest、.spec-rev（导出判据）
+     *
+     *   ── 免 root ────────────────────────────────────────────
+     *   清：只有 *.md 和 dshxpandh-clean.sh（纯展示，删了不影响任何流程）
+     *   留：其余全部。共享目录是免 root 下唯一的通道，判错一个就断下发，
+     *       所以这档一律从严——宁可留痕，不能断功能。
+     */
     void scrubSharedCmds() {
         // 前提：必须确实拿到 root。没 root 时共享文件是唯一命令通道，
         // 清掉就等于断了下发路径（路径缺失），所以先确认再动手。
@@ -3909,7 +3938,11 @@ public class SettingsActivity extends Activity {
                 hasRoot = id != null && id.indexOf("uid=0") >= 0;
             } catch (Throwable t) { hasRoot = false; }
         }
-        if (!hasRoot) return;   // 没 root 就静默跳过，什么都不删
+        // 分级清理（2026-12-05）：
+        //   有 root —— 全清。共享命令文件也不需要了，命令改走私有目录。
+        //   没 root —— 只清「纯展示、不影响下发」的那几类，
+        //              c-*.bin / cmd-*.json 必须留着，那是免 root 下唯一的命令通道。
+        //              以前是一刀切 return，导致免 root 用户盘上痕迹永远在，这是漏的。
         int n = 0;
         try {
             File d = new File(CTRL);
@@ -3925,8 +3958,32 @@ public class SettingsActivity extends Activity {
                     boolean isDoc = name.endsWith(".md") || name.equals("dshxpandh-clean.sh");
                     // 脚本与能力开关的主副本都在 prefs 里，盘上这份只是给人看的副本，
                     // 隐身模式下它就是最扎眼的痕迹，一起清掉。
-                    boolean isScriptDir = name.equals("scripts") || name.equals("abilities");
+                    boolean isScriptDir = name.equals("scripts") || name.equals("abilities")
+                            || name.equals("dsh-plugin");
+                    // 「只保留必须的」（2026-12-05）：下面这些在盘上都是可再生的，有 root 就一起清。
+                    // 逐个查过读取方：
+                    //   alive-*/probe-*     心跳标记，目标进程 60s 内会重写，删了只丢一次状态显示
+                    //   capabilities.json   界面是从 APK assets 读的，盘上这份是导出副本
+                    //   dsh-plugin/         插件分发副本，点「释放插件」可重建
+                    //   apply-hit           代码里没有读写方，历史遗留
+                    //   *.bak / prefs.bak-* 手动备份残留，代码不引用
+                    // 必须留：config.json（全局配置兜底）、.spec-manifest/.spec-rev（导出判据）
+                    boolean isFluff = name.startsWith("alive-") || name.startsWith("probe-")
+                            || name.equals("capabilities.json")
+                            || name.equals("apply-hit")
+                            || name.startsWith("prefs.bak-")
+                            || name.startsWith("config.json.bak")
+                            || name.startsWith("marvis-dshxpandh.json.bak");
+                    if (isFluff) {
+                        // 免 root 不碰：共享目录是它唯一的通道，判错一个就可能断下发。
+                        // 有 root 才清（那时命令走私有目录，盘上这些都可再生）。
+                        if (!hasRoot) continue;
+                        try { if (new File(d, name).delete()) n++; } catch (Throwable t) { }
+                        continue;
+                    }
                     if (isScriptDir) {
+                        // 免 root 保留：目标 App 读的就是这份盘上副本（prefs 在它那儿拿不到）
+                        if (!hasRoot) continue;
                         try {
                             File sub = new File(d, name);
                             File[] kids = sub.listFiles();
@@ -3935,11 +3992,15 @@ public class SettingsActivity extends Activity {
                         continue;
                     }
                     if (!isCmd && !isDoc) continue;
+                    // 免 root 时保住命令通道：删了它，后续下发直接断（路径缺失）
+                    if (!hasRoot && isCmd) continue;
                     try { if (new File(d, name).delete()) n++; } catch (Throwable t) { }
                 }
             }
         } catch (Throwable t) { }
         // 旧目录：有 root 才敢删（无 root 时它可能是唯一的备选路径）
+        // 注意这里必须真判断 hasRoot —— 以前注释这么写、代码没判断，免 root 也会被删。
+        if (!hasRoot) { if (n > 0) toast("已清理 " + n + " 个残留文件"); return; }
         try {
             File oldDir = new File("/sdcard/Download/DSHxpandh");
             if (oldDir.isDirectory()) {
